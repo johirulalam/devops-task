@@ -1,0 +1,13 @@
+# Single-node kind cluster (keeps the local footprint small).
+#   kind create cluster --config k8s/kind/kind-config.yaml
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: devops-task
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      # Traefik's NodePort -> host port 8081 (8080/80 are often taken locally).
+      - containerPort: 30080
+        hostPort: 8081
+        listenAddress: "127.0.0.1"
+        protocol: TCP
