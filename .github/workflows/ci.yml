@@ -178,7 +178,7 @@ jobs:
       - name: Upload SARIF to GitHub code scanning
         if: always() && hashFiles('trivy.sarif') != ''
         continue-on-error: true # fork PRs cannot write security events
-        uses: github/codeql-action/upload-sarif@e274593ecfcbcdc39c8f034978d84614cebcb71d # v4.39.5
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy.sarif
           category: trivy-image
