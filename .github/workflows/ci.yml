@@ -21,6 +21,7 @@ env:
   ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
   TFLINT_IMAGE: ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc
   KUBECONFORM_IMAGE: ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
+  HELM_IMAGE: alpine/helm:4.3.2@sha256:a3b9d617c0c30a6c488cebb429c4ba83995a26dc2184599af5fd408a361b2e67
   PROMETHEUS_IMAGE: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
   ALERTMANAGER_IMAGE: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
   ALLOY_IMAGE: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
@@ -120,6 +121,22 @@ jobs:
           kubectl kustomize k8s/overlays/local > rendered.yaml
           docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary < rendered.yaml
           docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary < k8s/kind/traefik.yaml
+
+      - name: Helm chart (lint + render each environment + kubeconform strict)
+        run: |
+          helm() { docker run --rm -v "$PWD:/w" -w /w "$HELM_IMAGE" "$@"; }
+          crds='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          helm lint charts/devops-task --strict --set metricsToken.value=ci
+          for env in staging production; do
+            helm lint charts/devops-task --strict -f "charts/devops-task/values-${env}.yaml"
+            # Render as the cluster would see it: deployed by digest, with the
+            # Prometheus Operator CRDs present (so the ServiceMonitor is checked too).
+            helm template devops-task charts/devops-task -f "charts/devops-task/values-${env}.yaml" \
+              --api-versions monitoring.coreos.com/v1/ServiceMonitor \
+              --set image.digest="sha256:$(printf '%064d' 0)" > "helm-${env}.yaml"
+            docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary \
+              -schema-location default -schema-location "${crds}" < "helm-${env}.yaml"
+          done
 
   image:
     name: Build, smoke test & scan image
@@ -270,4 +287,4 @@ jobs:
       - name: trivy config (fail on HIGH/CRITICAL)
         run: |
           docker run --rm -v "$PWD:/src" -w /src "$TRIVY_IMAGE" \
-            config --severity HIGH,CRITICAL --exit-code 1 .
+            config --severity HIGH,CRITICAL --exit-code 1 --helm-set metricsToken.value=ci .

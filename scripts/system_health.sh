@@ -407,18 +407,20 @@ notify() {
     return 0
   }
 
-  text="*${HOST}* health changed ${previous} -> ${current}"
+  # Discord wants "content" and **bold**; Slack wants "text" and *bold*.
+  local field=text bold='*'
+  if [[ ${WEBHOOK_URL} == *discord.com/api/webhooks* || ${WEBHOOK_URL} == *discordapp.com/api/webhooks* ]]; then
+    field=content bold='**'
+  fi
+  text="${bold}${HOST}${bold} health changed ${previous} -> ${current}"
   for alert in "${ALERTS[@]}"; do
     text+=$'\n'"[${alert%%|*}] ${alert#*|}"
   done
-  # Discord expects "content", Slack expects "text".
-  if [[ ${WEBHOOK_URL} == *discord.com/api/webhooks* || ${WEBHOOK_URL} == *discordapp.com/api/webhooks* ]]; then
-    payload=$(printf '{"content":"%s"}' "$(json_escape "${text}")")
-  else
-    payload=$(printf '{"text":"%s"}' "$(json_escape "${text}")")
-  fi
+  payload=$(printf '{"%s":"%s"}' "${field}" "$(json_escape "${text}")")
+  # The URL goes in on stdin as curl config, so the webhook token never
+  # shows up in `ps` output for other users on the host.
   curl -fsS --max-time 10 --retry 2 -H 'Content-Type: application/json' \
-    -d "${payload}" "${WEBHOOK_URL}" >/dev/null ||
+    -d "${payload}" --config - <<<"url = \"${WEBHOOK_URL}\"" >/dev/null ||
     echo "${SCRIPT_NAME}: webhook delivery failed (status unaffected)" >&2
 }
 

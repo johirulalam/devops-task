@@ -40,6 +40,7 @@ groups:
         annotations:
           summary: "High 5xx error rate on devops-task ({{ $value | humanizePercentage }})"
           description: "More than 5% of requests returned 5xx over the last 5 minutes. Check the Application dashboard's error logs panel."
+          runbook: "https://github.com/johirulalam/devops-task#walkthrough-investigating-an-error-spike"
 
       - alert: AppHighLatencyP95
         # p95 above 500ms for 10m: slower than our latency objective but not

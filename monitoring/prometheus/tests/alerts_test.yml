@@ -47,6 +47,7 @@ tests:
             exp_annotations:
               summary: "High 5xx error rate on devops-task (10%)"
               description: "More than 5% of requests returned 5xx over the last 5 minutes. Check the Application dashboard's error logs panel."
+              runbook: "https://github.com/johirulalam/devops-task#walkthrough-investigating-an-error-spike"
 
   - name: one error at very low traffic does not page
     interval: 1m

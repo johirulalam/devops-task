@@ -1,0 +1,25 @@
+{{- if and .Values.serviceMonitor.enabled (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor") }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "devops-task.fullname" . }}
+  labels:
+    {{- include "devops-task.labels" . | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "devops-task.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.serviceMonitor.interval }}
+      # /metrics needs the same bearer token the app reads.
+      authorization:
+        type: Bearer
+        credentials:
+          name: {{ include "devops-task.metricsSecretName" . }}
+          key: METRICS_TOKEN
+{{- end }}

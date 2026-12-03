@@ -1,0 +1,14 @@
+{{ include "devops-task.fullname" . }} {{ include "devops-task.version" . }} is deployed to {{ .Release.Namespace }} (revision {{ .Release.Revision }}).
+
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "devops-task.fullname" . }}
+{{- if .Values.ingress.enabled }}
+  curl {{ if .Values.ingress.tls }}https{{ else }}http{{ end }}://{{ .Values.ingress.host }}/health
+{{- end }}
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "devops-task.fullname" . }} 8082:{{ .Values.service.port }}
+
+Roll back to the previous revision:
+  helm -n {{ .Release.Namespace }} rollback {{ .Release.Name }}
+{{- if and .Values.serviceMonitor.enabled (not (.Capabilities.APIVersions.Has "monitoring.coreos.com/v1/ServiceMonitor")) }}
+
+NOTE: serviceMonitor.enabled is set but the ServiceMonitor CRD is not installed, so no ServiceMonitor was created.
+{{- end }}

@@ -1,0 +1,140 @@
+# Defaults match k8s/base. values-staging.yaml and values-production.yaml
+# only override what differs per environment.
+
+image:
+  repository: ghcr.io/johirulalam/devops-task
+  tag: ""      # defaults to the chart's appVersion
+  digest: ""   # sha256:...; when set it wins over the tag. CD should deploy by digest.
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Only used when autoscaling is off; the HPA owns the replica count otherwise.
+replicaCount: 2
+
+# Non-secret settings, rendered into a ConfigMap. Its checksum is a pod
+# annotation, so changing a value here rolls the pods.
+config:
+  APP_ENV: kubernetes
+  LOG_LEVEL: info
+  SHUTDOWN_TIMEOUT: 15s
+
+# Bearer token required to scrape /metrics. Production should point at a
+# Secret managed outside Helm (External Secrets Operator syncing from AWS
+# Secrets Manager); `value` is for local clusters only, because Helm keeps
+# rendered values in its release history.
+metricsToken:
+  existingSecret: ""   # Secret name; must hold the key METRICS_TOKEN
+  value: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}   # e.g. eks.amazonaws.com/role-arn for IRSA
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  capabilities:
+    drop: ["ALL"]
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 32Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi
+
+# Readiness fails fast (2 x 5s) so a bad pod leaves the Service quickly;
+# liveness is more tolerant (3 x 10s) so a slow moment doesn't restart it.
+readinessProbe:
+  httpGet:
+    path: /health
+    port: http
+  periodSeconds: 5
+  timeoutSeconds: 2
+  failureThreshold: 2
+livenessProbe:
+  httpGet:
+    path: /health
+    port: http
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 3
+
+# preStop sleep keeps the pod serving while endpoint removal propagates;
+# the grace period must cover it plus the app's SHUTDOWN_TIMEOUT.
+preStopSleepSeconds: 5
+terminationGracePeriodSeconds: 30
+
+# Zero-downtime rollout: one extra pod at a time, never below desired.
+strategy:
+  maxSurge: 1
+  maxUnavailable: 0
+minReadySeconds: 5
+progressDeadlineSeconds: 120
+revisionHistoryLimit: 10
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: true
+  className: traefik
+  annotations: {}
+  host: devops-task.localtest.me
+  tls: []   # [{ secretName: devops-task-tls }] -> TLS for ingress.host
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+# maxUnavailable rather than minAvailable: with a single replica (staging)
+# minAvailable: 1 would block every node drain.
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+# Default-deny for the app pods: only these namespaces / CIDRs may connect,
+# and the app makes no outbound connections. Kubelet probes are not affected.
+# Leaving both lists empty denies all ingress.
+networkPolicy:
+  enabled: true
+  allowFromNamespaces:
+    - traefik
+    - monitoring
+  allowFromCIDRs: []
+
+# Spread replicas over nodes (and zones, in production).
+topologySpread:
+  - topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+
+# Prometheus Operator scrape config. Rendered only when the CRD exists.
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  labels: {}   # e.g. release: kube-prometheus-stack
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

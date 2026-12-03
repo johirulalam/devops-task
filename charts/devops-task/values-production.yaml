@@ -1,0 +1,52 @@
+# Production: at least three replicas spread over zones, more headroom,
+# scraped by the Prometheus Operator.
+#   helm upgrade --install devops-task charts/devops-task -n devops-task \
+#     -f charts/devops-task/values-production.yaml --set image.digest=sha256:... \
+#     --rollback-on-failure --timeout 5m
+
+config:
+  APP_ENV: production
+  LOG_LEVEL: info
+
+metricsToken:
+  existingSecret: devops-task-metrics   # synced by External Secrets Operator
+
+autoscaling:
+  minReplicas: 3
+  maxReplicas: 10
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
+  limits:
+    cpu: "1"
+    memory: 256Mi
+
+ingress:
+  className: alb   # AWS Load Balancer Controller
+  host: devops-task.example.com
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+    # No certificate-arn: the controller picks the ACM certificate for the host.
+
+networkPolicy:
+  allowFromNamespaces:
+    - monitoring
+  allowFromCIDRs:
+    - 10.0.0.0/16   # the VPC CIDR: the ALB reaches pods directly in IP mode
+
+topologySpread:
+  - topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: ScheduleAnyway
+  - topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+
+serviceMonitor:
+  enabled: true
+  labels:
+    release: kube-prometheus-stack

@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 #
-# kind-up.sh - create a local kind cluster and deploy the app with Kustomize.
+# kind-up.sh - create a local kind cluster and deploy the app with Kustomize
+# (default) or the Helm chart.
 #
-#   scripts/k8s/kind-up.sh            # cluster + ingress + metrics-server + app 1.0.0
+#   scripts/k8s/kind-up.sh                     # cluster + ingress + metrics-server + app 1.0.0
 #   IMAGE_TAG=1.1.0 scripts/k8s/kind-up.sh
+#   DEPLOY_WITH=helm scripts/k8s/kind-up.sh    # same app, from charts/devops-task
 #
 # Idempotent: re-running reuses the cluster and re-applies the manifests.
-# Requires: docker, kind, kubectl.
+# Switching DEPLOY_WITH removes the other method's objects first.
+# Requires: docker, kind, kubectl. Helm is used if installed, otherwise the
+# pinned alpine/helm image is run in Docker.
 
 set -Eeuo pipefail
 
@@ -16,8 +20,19 @@ IMAGE_TAG="${IMAGE_TAG:-1.0.0}"
 IMAGE="devops-task:${IMAGE_TAG}"
 METRICS_SERVER_VERSION="${METRICS_SERVER_VERSION:-v0.9.1}"
 SECRETS_FILE="${ROOT}/k8s/overlays/local/secrets.env"
+DEPLOY_WITH="${DEPLOY_WITH:-kustomize}"
+NS=devops-task
 
-log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+# shellcheck source=scripts/k8s/lib.sh
+source "${ROOT}/scripts/k8s/lib.sh"
+
+case "${DEPLOY_WITH}" in
+  kustomize | helm) ;;
+  *)
+    echo "DEPLOY_WITH must be kustomize or helm, got: ${DEPLOY_WITH}" >&2
+    exit 1
+    ;;
+esac
 
 for cmd in docker kind kubectl; do
   command -v "${cmd}" >/dev/null || {
@@ -60,13 +75,34 @@ fi
 log "Waiting for the ingress controller"
 kubectl -n traefik rollout status deployment/traefik --timeout=180s
 
-log "Deploying the app (kustomize overlay: local)"
-kubectl apply -k "${ROOT}/k8s/overlays/local"
-kubectl -n devops-task set image deployment/devops-task "app=${IMAGE}" >/dev/null
-kubectl -n devops-task rollout status deployment/devops-task --timeout=180s
+if [[ ${DEPLOY_WITH} == helm ]]; then
+  log "Deploying the app (Helm chart: charts/devops-task)"
+  # Namespace (with Pod Security "restricted") and Traefik's read access to it.
+  kubectl apply -f "${ROOT}/k8s/overlays/local/namespace.yaml"
+  kubectl -n "${NS}" apply -f "${ROOT}/k8s/overlays/local/traefik-rbac.yaml"
+  # Objects left by a Kustomize deploy would block Helm from owning the names.
+  kubectl -n "${NS}" delete deploy,svc,ingress,hpa,pdb,networkpolicy,serviceaccount,configmap,secret \
+    -l 'app.kubernetes.io/part-of=devops-task,app.kubernetes.io/managed-by!=Helm' --ignore-not-found
+  # --rollback-on-failure: if the new pods never become ready, Helm puts the
+  # previous revision back by itself.
+  helm upgrade --install devops-task charts/devops-task -n "${NS}" \
+    --set image.repository=devops-task --set image.tag="${IMAGE_TAG}" \
+    --set-string metricsToken.value="$(sed -n 's/^METRICS_TOKEN=//p' "${SECRETS_FILE}")" \
+    --rollback-on-failure --timeout 3m
+else
+  helm_release=$(kubectl -n "${NS}" get secret -l owner=helm,name=devops-task -o name 2>/dev/null || true)
+  if [[ -n ${helm_release} ]]; then
+    log "Removing the Helm release first"
+    helm uninstall devops-task -n "${NS}" --wait
+  fi
+  log "Deploying the app (kustomize overlay: local)"
+  kubectl apply -k "${ROOT}/k8s/overlays/local"
+  kubectl -n "${NS}" set image deployment/devops-task "app=${IMAGE}" >/dev/null
+fi
+kubectl -n "${NS}" rollout status deployment/devops-task --timeout=180s
 
 log "Ready"
-kubectl -n devops-task get deploy,pods,svc,ingress,hpa -o wide
+kubectl -n "${NS}" get deploy,pods,svc,ingress,hpa -o wide
 cat <<EOF
 
 App via Ingress:      curl http://devops-task.localtest.me:8081/

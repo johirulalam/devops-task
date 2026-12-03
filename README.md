@@ -81,13 +81,14 @@ terraform/
   global/               ECR repository, GitHub OIDC provider, image publish role
   app/                  per-environment EC2 host (env/staging.tfvars, env/production.tfvars)
   modules/app_server/   EC2 + SG + IAM + CloudWatch logs + cloud-init + deploy script, with tests
+charts/devops-task/     Helm chart of the same workload, values-staging.yaml / values-production.yaml
 k8s/
   base/                 Deployment, Service, Ingress, HPA, PDB, NetworkPolicy, ServiceAccount
   overlays/local/       namespace (PSA restricted), image tag, secretGenerator, Traefik RBAC
   kind/                 kind cluster config, Traefik ingress controller
 scripts/
   system_health.sh      host health check (+ tests/, systemd/ timer, cron/)
-  k8s/                  kind-up.sh, rollout-demo.sh
+  k8s/                  kind-up.sh (Kustomize or Helm), rollout-demo.sh, helm-demo.sh
 docs/                   screenshots and recorded demo output
 ```
 
@@ -124,7 +125,7 @@ flowchart LR
     app["app :8080"]
     prom[Prometheus] -->|scrape /metrics| app
     prom --> cad[cAdvisor]
-    prom --> node["node-exporter<br/>(host netns, binds 172.31.250.1 only)"]
+    prom --> node["node-exporter<br/>(host netns, binds 10.250.250.1 only)"]
     prom -->|alerts| am[Alertmanager]
     alloy[Alloy] -->|container logs via| proxy["docker-socket-proxy<br/>(GET-only allow-list)"]
     cad --> proxy
@@ -398,8 +399,59 @@ kubectl -n devops-task get hpa,pdb,pods
 - **IAM for pods**: EKS Pod Identity (or IRSA), if the app ever needs AWS APIs.
 - **Scaling**: Karpenter or Cluster Autoscaler for nodes. Keep the HPA, and add `topologySpreadConstraints` across AZs.
 - **NetworkPolicy** needs the VPC CNI's network policy agent (or Calico) enabled.
-- **Delivery**: Argo CD or Flux pulling this Kustomize overlay, instead of `kubectl apply` from CI.
+- **Delivery**: Argo CD or Flux syncing the Helm chart below with the environment's values file, instead of
+  `kubectl apply` from CI.
 - **Observability**: the same dashboards, with the Prometheus Operator / Grafana Alloy Helm chart, or Amazon Managed Prometheus/Grafana.
+
+### Helm chart
+
+`charts/devops-task` packages the same workload, with a values file per environment. The defaults match `k8s/base`;
+the environment files only hold what differs.
+
+| | staging | production |
+|---|---|---|
+| Replicas (HPA) | 1–3 | 3–10 |
+| Resources (request / limit) | 25m, 32Mi / 250m, 96Mi | 100m, 64Mi / 1 CPU, 256Mi |
+| `LOG_LEVEL` | debug | info |
+| Spread | nodes | zones, then nodes |
+| Ingress | ALB, `staging.devops-task.example.com` | ALB, `devops-task.example.com` |
+| ServiceMonitor | no | yes (Prometheus Operator) |
+
+```bash
+make helm-lint                 # lint with default, staging and production values
+make kind-helm                 # kind cluster with the app installed from the chart
+scripts/k8s/helm-demo.sh       # upgrade, failed upgrade + auto-rollback, manual rollback, with live traffic
+helm upgrade --install devops-task charts/devops-task -n devops-task \
+  -f charts/devops-task/values-production.yaml --set image.digest=sha256:... \
+  --rollback-on-failure --timeout 5m
+helm -n devops-task rollback devops-task      # previous revision
+```
+
+Recorded on kind ([`docs/helm-kind-demo.txt`](docs/helm-kind-demo.txt)), with a request every 100 ms through the Ingress:
+
+| Step | Requests | Failed |
+|---|---|---|
+| `helm upgrade` 1.0.0 → 1.1.0 | 148 | **0** |
+| Upgrade to a tag that doesn't exist: pods never get ready, Helm rolls back after 60 s | 582 | **0** |
+| `helm rollback` to revision 1 | 190 | **0** |
+
+On the same cluster the NetworkPolicy was checked from two namespaces: a pod in `default` couldn't reach the
+Service, while one in `monitoring` could.
+
+- **Deploy by digest.** `image.digest` wins over `image.tag`, so a release can't change under a re-pushed tag.
+- **`--rollback-on-failure`** (Helm 4's `--atomic`) waits for the new pods to become ready and puts the previous
+  revision back if they don't.
+- **Config changes roll the pods.** ConfigMap and Secret checksums are pod annotations, the Helm equivalent of
+  Kustomize's hash suffixes.
+- **Secrets.** Staging and production point `metricsToken.existingSecret` at a Secret synced by External Secrets.
+  The chart creates one only from `metricsToken.value`, for local clusters, and refuses to render if neither is set.
+- **values.schema.json** rejects unknown keys and bad values (a typo like `autoscalling`, a malformed digest), so a
+  mistake fails at `helm lint` instead of being silently ignored.
+- **NetworkPolicy.** On EKS the ALB targets pods directly (IP mode), so production allows the VPC CIDR instead of an
+  ingress controller namespace. If both lists are empty, the chart renders deny-all, not an empty `from` (which
+  would allow everyone).
+- CI lints the chart, renders staging and production, and validates the output with kubeconform, including the
+  ServiceMonitor CRD. Trivy scans the rendered chart too.
 
 ## Observability
 
@@ -438,7 +490,7 @@ All images are pinned to exact versions.
 
 | Service | Host access | Why it's needed and how it's limited |
 |---|---|---|
-| node-exporter | `network_mode: host`, `pid: host`; `/proc`, `/sys`, `/` read-only | Host metrics must come from the host's namespaces, otherwise it reports the container's own network interfaces. It **listens only on 172.31.250.1**, the gateway IP of the internal network, so it's not reachable from localhost, the LAN or the internet. |
+| node-exporter | `network_mode: host`, `pid: host`; `/proc`, `/sys`, `/` read-only | Host metrics must come from the host's namespaces, otherwise it reports the container's own network interfaces. It **listens only on 10.250.250.1**, the gateway IP of the internal network, so it's not reachable from localhost, the LAN or the internet. |
 | cAdvisor | read-only: `/sys`, `/proc` and `/var/lib/docker` (the last two under `/rootfs`), `/dev/disk`; `/dev/kmsg` + `CAP_SYSLOG` | Reads cgroup stats from `/sys`, per-container network from `/proc/<pid>/net/dev`, and container metadata from Docker's layer DB. `CAP_SYSLOG` lets it read OOM-kill events from the kernel log. **Not privileged**, and I didn't use the usual `/:/rootfs` mount of the whole host. Every metric the dashboards use was checked without them. |
 | docker-socket-proxy | `/var/run/docker.sock` read-only, host `docker` group | The only container that touches the socket. It runs as `nobody`, and accepts only requests from `alloy` and `cadvisor`, and only `GET` on a regex allow-list (containers, logs, stats, events, networks). `POST`/`DELETE`, exec and everything else get a 403. |
 | Alloy | none | Gets logs over HTTP from the proxy. It runs as its own non-root user (the image defaults to root only for direct socket access). |
@@ -500,9 +552,22 @@ almost no traffic.
 Critical alerts go to Discord within ~10 s and repeat hourly. Warnings are batched and repeat every 4 h. If
 `AppInstanceDown` is firing, the app's error and latency alerts are suppressed, because they're symptoms of the same thing.
 
-To get notifications, put a Discord webhook URL into `secrets/alert_webhook_url` and restart Alertmanager. For Slack,
-swap the receiver to `slack_configs` with the same file. While the file is empty, alerts still show up in Prometheus and
-Alertmanager, and Alertmanager logs that it couldn't deliver them.
+Alerts go to a `#devops-alerts` channel through a Discord webhook (channel settings → Integrations → Webhooks). To
+wire up your own channel:
+
+```bash
+ALERT_DISCORD_WEBHOOK_URL='https://discord.com/api/webhooks/...' make env   # writes secrets/alert_webhook_url
+docker compose --profile monitoring restart alertmanager
+make alert-test                                                            # test alert, resolves after 3 min
+```
+
+Each message carries the summary, the description and, where there is one, a runbook link. Resolved alerts get a
+message too. This is the error-spike alert from the walkthrough below, as it arrived:
+
+![Discord: AppHighErrorRate firing and resolved](docs/images/discord-alerts.png)
+
+For Slack, swap the receiver to `slack_configs` with the same file. While the file is empty, alerts still show up in
+Prometheus and Alertmanager; they just aren't delivered anywhere.
 
 #### Runbook: app down
 
@@ -549,9 +614,10 @@ HEALTH_WEBHOOK_URL=https://discord.com/api/webhooks/... scripts/system_health.sh
 - **Exit codes:** `0` OK, `1` WARNING, `2` CRITICAL, `3` UNKNOWN (the script itself failed).
 - **Logging:** the log rotates at 1 MiB, keeping 5 files, with `flock` so overlapping runs can't corrupt it.
 - **Notifications:** with `HEALTH_WEBHOOK_URL` set, it posts to Slack/Discord only when the overall status **changes**
-  (OK → WARNING, CRITICAL → OK). It doesn't post on every run.
+  (OK → WARNING, CRITICAL → OK). It doesn't post on every run. The URL is handed to curl on stdin, so the webhook
+  token never shows up in `ps`.
 - **Robustness:** `df` is wrapped in a timeout so a hung NFS mount can't hang the script. It is shellcheck-clean,
-  and `scripts/tests/test_system_health.sh` has 13 tests.
+  and `scripts/tests/test_system_health.sh` has 20 tests, including the webhook behaviour (with a fake curl).
 
 Run it every 5 minutes with the **systemd timer** (preferred):
 

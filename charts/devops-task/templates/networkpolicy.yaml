@@ -1,0 +1,37 @@
+{{- if .Values.networkPolicy.enabled }}
+# Default-deny: only the listed namespaces (in-cluster ingress controller,
+# monitoring) and CIDRs (an ALB in IP mode connects from VPC addresses) may
+# connect, and the app may not open outbound connections.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "devops-task.fullname" . }}
+  labels:
+    {{- include "devops-task.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "devops-task.selectorLabels" . | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  {{- $np := .Values.networkPolicy }}
+  {{- if or $np.allowFromNamespaces $np.allowFromCIDRs }}
+  ingress:
+    - from:
+        {{- range $np.allowFromNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . | quote }}
+        {{- end }}
+        {{- range $np.allowFromCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - port: http
+          protocol: TCP
+  {{- else }}
+  # Nothing listed: deny all. (A rule with an empty "from" would allow everyone.)
+  ingress: []
+  {{- end }}
+  egress: []
+{{- end }}

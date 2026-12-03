@@ -1,0 +1,39 @@
+# Staging: smaller, chattier logs, can drop to one replica overnight.
+#   helm upgrade --install devops-task charts/devops-task -n devops-task-staging \
+#     -f charts/devops-task/values-staging.yaml --set image.digest=sha256:...
+
+config:
+  APP_ENV: staging
+  LOG_LEVEL: debug
+
+metricsToken:
+  existingSecret: devops-task-metrics   # synced by External Secrets Operator
+
+autoscaling:
+  minReplicas: 1
+  maxReplicas: 3
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 32Mi
+  limits:
+    cpu: 250m
+    memory: 96Mi
+
+ingress:
+  className: alb   # AWS Load Balancer Controller
+  host: staging.devops-task.example.com
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+    # No certificate-arn: the controller picks the ACM certificate for the host.
+
+networkPolicy:
+  allowFromNamespaces:
+    - monitoring
+  allowFromCIDRs:
+    - 10.0.0.0/16   # the VPC CIDR: the ALB reaches pods directly in IP mode
