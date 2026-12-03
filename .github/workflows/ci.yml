@@ -21,6 +21,9 @@ env:
   ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
   TFLINT_IMAGE: ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc
   KUBECONFORM_IMAGE: ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
+  PROMETHEUS_IMAGE: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+  ALERTMANAGER_IMAGE: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+  ALLOY_IMAGE: grafana/alloy:v1.22.0@sha256:9acc2529bc1edb7f5b2bd801dd8334ebc80c158e3a9e5526ecd7c9a273d43189
   TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
   MIN_COVERAGE: "80"
 
@@ -105,8 +108,11 @@ jobs:
       - name: system_health.sh behavioural tests
         run: scripts/tests/test_system_health.sh
 
-      - name: docker compose config
-        run: docker compose config --quiet
+      - name: docker compose config (app and monitoring profile)
+        run: |
+          make env
+          docker compose config --quiet
+          docker compose --profile monitoring config --quiet
 
       - name: Kubernetes manifests (kustomize build + kubeconform strict)
         run: |
@@ -182,6 +188,38 @@ jobs:
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" \
             image --no-progress --scanners vuln --severity CRITICAL --exit-code 1 devops-task:ci
+
+  monitoring:
+    name: Monitoring config & alert tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: promtool check config + rules
+        run: |
+          docker run --rm -v "$PWD/monitoring/prometheus:/etc/prometheus" --entrypoint promtool "$PROMETHEUS_IMAGE" \
+            check config /etc/prometheus/prometheus.yml
+
+      - name: promtool alert unit tests
+        run: |
+          docker run --rm -v "$PWD/monitoring/prometheus:/etc/prometheus" -w /etc/prometheus/tests \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" test rules alerts_test.yml
+
+      - name: amtool check-config
+        run: |
+          docker run --rm -v "$PWD/monitoring/alertmanager:/etc/am" --entrypoint amtool "$ALERTMANAGER_IMAGE" \
+            check-config /etc/am/alertmanager.yml
+
+      - name: Alloy config syntax
+        run: docker run --rm -v "$PWD/monitoring/alloy:/etc/alloy" "$ALLOY_IMAGE" fmt /etc/alloy/config.alloy > /dev/null
+
+      - name: Grafana dashboards are valid JSON with unique UIDs
+        run: |
+          for f in monitoring/grafana/dashboards/*.json; do jq -e '.uid and .title and (.panels | length > 0)' "$f" > /dev/null; done
+          test "$(jq -r .uid monitoring/grafana/dashboards/*.json | sort | uniq -d)" = ""
 
   terraform:
     name: Terraform fmt, validate, lint & test
