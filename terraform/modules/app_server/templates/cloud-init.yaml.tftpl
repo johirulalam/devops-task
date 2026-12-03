@@ -1,0 +1,54 @@
+#cloud-config
+# Rendered by Terraform (templatefile). Bootstraps Docker and the deploy
+# tooling, then performs the first deployment if an initial image is given.
+
+package_update: true
+packages:
+  - docker
+
+write_files:
+  - path: /etc/devops-task/deploy.env
+    owner: root:root
+    permissions: "0644"
+    content: |
+      AWS_REGION=${aws_region}
+      LOG_GROUP=${log_group}
+      LOG_DRIVER=awslogs
+      HOST_PORT=80
+      CONTAINER_NAME=devops-task
+      MEMORY_LIMIT=256m
+      CPU_LIMIT=0.5
+
+  # Non-secret runtime configuration for the container. Secrets would come
+  # from SSM Parameter Store / Secrets Manager at deploy time instead.
+  - path: /etc/devops-task/app.env
+    owner: root:root
+    permissions: "0640"
+    content: |
+      APP_ENV=${environment}
+      LOG_LEVEL=${app_log_level}
+      SHUTDOWN_TIMEOUT=15s
+
+  - path: /usr/local/bin/deploy-app.sh
+    owner: root:root
+    permissions: "0755"
+    encoding: b64
+    content: ${deploy_script_b64}
+
+  # Bound Docker's local log copies; the awslogs driver ships the real logs.
+  - path: /etc/docker/daemon.json
+    owner: root:root
+    permissions: "0644"
+    content: |
+      {
+        "live-restore": true,
+        "log-driver": "json-file",
+        "log-opts": { "max-size": "10m", "max-file": "3" }
+      }
+
+runcmd:
+  - systemctl enable --now docker
+%{ if initial_image != "" ~}
+  # Best effort: if the image is not in ECR yet, the CD pipeline deploys later.
+  - /usr/local/bin/deploy-app.sh deploy "${initial_image}" || echo "initial deploy skipped"
+%{ endif ~}
