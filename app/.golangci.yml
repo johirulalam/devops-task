@@ -1,0 +1,37 @@
+# golangci-lint v2 configuration. Run: golangci-lint run ./...
+version: "2"
+
+run:
+  timeout: 3m
+
+linters:
+  # "standard" = errcheck, govet, ineffassign, staticcheck, unused
+  default: standard
+  enable:
+    - bodyclose       # unclosed HTTP response bodies leak connections
+    - errorlint       # wrapped-error comparisons
+    - gosec           # security issues
+    - misspell
+    - noctx           # outbound HTTP calls must carry a context/timeout
+    - revive
+    - unconvert
+    - usestdlibvars
+  settings:
+    revive:
+      rules:
+        - name: exported
+        - name: var-naming
+        - name: indent-error-flow
+        - name: error-return
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      # Test code may use convenience HTTP helpers without contexts.
+      - path: _test\.go
+        linters: [noctx, gosec]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
