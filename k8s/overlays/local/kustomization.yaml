@@ -1,0 +1,31 @@
+# Local overlay for a kind cluster.
+#   kubectl apply -k k8s/overlays/local
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: devops-task
+
+resources:
+  - namespace.yaml
+  - traefik-rbac.yaml
+  - ../../base
+
+images:
+  - name: devops-task
+    newTag: 1.0.0 # image is built locally and loaded with `kind load docker-image`
+
+configMapGenerator:
+  - name: devops-task-config
+    behavior: merge
+    literals:
+      - APP_ENV=kind
+
+# Sensitive values are NOT committed. secrets.env is git-ignored and created
+# by scripts/k8s/kind-up.sh (random token) from secrets.env.example.
+# In production this is replaced by External Secrets Operator syncing from
+# AWS Secrets Manager (see README).
+secretGenerator:
+  - name: devops-task-secrets
+    envs:
+      - secrets.env
+    type: Opaque
