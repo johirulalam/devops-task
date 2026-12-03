@@ -36,3 +36,6 @@ health_log.txt.*
 .vscode/
 *.swp
 .DS_Store
+
+# Terraform lock files are committed for root stacks only
+terraform/modules/**/.terraform.lock.hcl
