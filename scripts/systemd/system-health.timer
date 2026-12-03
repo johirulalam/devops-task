@@ -1,0 +1,15 @@
+# /etc/systemd/system/system-health.timer
+[Unit]
+Description=Run system_health.sh every 5 minutes
+
+[Timer]
+# Wall-clock aligned: :00, :05, :10, ...
+OnCalendar=*:0/5
+# Spread a fleet's runs a little so they do not all fire on the same second.
+RandomizedDelaySec=30s
+AccuracySec=10s
+# Run once at boot if a scheduled run was missed while the host was down.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
