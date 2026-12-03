@@ -1,0 +1,18 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: devops-task
+spec:
+  ingressClassName: traefik
+  rules:
+    # *.localtest.me resolves to 127.0.0.1 in public DNS: no /etc/hosts edit.
+    - host: devops-task.localtest.me
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: devops-task
+                port:
+                  name: http

@@ -1,0 +1,100 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: devops-task
+spec:
+  replicas: 2 # HPA takes over from here (min 2)
+  revisionHistoryLimit: 10 # keeps ReplicaSets for `kubectl rollout undo`
+  minReadySeconds: 5 # a pod must stay Ready 5s before it counts as available
+  progressDeadlineSeconds: 120 # a stuck rollout is reported as failed
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1 # add one new pod at a time...
+      maxUnavailable: 0 # ...and never drop below the desired count: zero downtime
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: devops-task
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: devops-task
+    spec:
+      serviceAccountName: devops-task
+      automountServiceAccountToken: false
+      # > preStop sleep (5s) + app SHUTDOWN_TIMEOUT (15s)
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        # Spread replicas across nodes when possible (no-op on 1-node kind).
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: devops-task
+      containers:
+        - name: app
+          image: devops-task # tag set per overlay (kustomize images:)
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: devops-task-config
+            - secretRef:
+                name: devops-task-secrets
+          env:
+            # Let the Go GC work against the container limit instead of being
+            # OOM-killed (Go >= 1.25 already sizes GOMAXPROCS from the CPU limit).
+            - name: GOMEMLIMIT
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          # Readiness gates traffic: fails fast (2 x 5s) so a bad pod leaves
+          # the Service quickly, and returns 503 while the app drains.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+          # Liveness restarts a wedged process: deliberately more tolerant
+          # (3 x 10s) so a brief slowdown does not cause a restart storm.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            # Keep serving for 5s after termination starts, while endpoint
+            # removal propagates to the ingress/kube-proxy; then SIGTERM
+            # triggers the app's graceful drain. (Native sleep: no shell needed.)
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
