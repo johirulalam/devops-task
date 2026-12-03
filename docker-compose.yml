@@ -1,0 +1,55 @@
+# Local runtime for the devops-task service.
+#
+#   docker compose up -d --build        # app on http://localhost:8080
+#
+name: devops-task
+
+x-logging: &default-logging
+  # Bounded local log files; Docker's default json-file driver grows forever.
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  app:
+    build:
+      context: .
+      args:
+        VERSION: ${APP_VERSION:-0.0.0-local}
+        COMMIT: ${GIT_COMMIT:-local}
+    image: devops-task:${APP_VERSION:-local}
+    container_name: devops-task-app
+    ports:
+      # Host port is overridable in case 8080 is taken locally; the spec default is 8080.
+      - "${APP_HOST_PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      APP_ENV: ${APP_ENV:-local}
+      SHUTDOWN_TIMEOUT: 15s
+      # Local demo only: exposes GET /fault to generate errors for dashboards.
+      ENABLE_FAULT_INJECTION: ${ENABLE_FAULT_INJECTION:-false}
+    healthcheck:
+      test: ["CMD", "/app/server", "healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    # Must exceed SHUTDOWN_TIMEOUT so in-flight requests can drain before SIGKILL.
+    stop_grace_period: 20s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+          pids: 100
+        reservations:
+          cpus: "0.10"
+          memory: 32M
+    logging: *default-logging
