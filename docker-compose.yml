@@ -201,7 +201,7 @@ services:
     image: prom/node-exporter:v1.13.1
     container_name: devops-task-node-exporter
     command:
-      - --web.listen-address=172.31.250.1:9100
+      - --web.listen-address=10.250.250.1:9100
       - --path.procfs=/host/proc
       - --path.sysfs=/host/sys
       - --path.rootfs=/host/root
@@ -298,12 +298,14 @@ networks:
   default: {}
   monitoring:
     # No external connectivity; the fixed subnet gives node-exporter a stable
-    # gateway address to listen on (see node-exporter above).
+    # gateway address to listen on (see node-exporter above). It is outside
+    # Docker's default address pools (172.17-31.x, 192.168.x), so a network
+    # Docker allocates later (compose default, kind, ...) can't overlap it.
     internal: true
     ipam:
       config:
-        - subnet: 172.31.250.0/24
-          gateway: 172.31.250.1
+        - subnet: 10.250.250.0/24
+          gateway: 10.250.250.1
   egress: {}
 
 volumes:

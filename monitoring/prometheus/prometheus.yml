@@ -35,7 +35,7 @@ scrape_configs:
   - job_name: node
     static_configs:
       # = gateway of the "monitoring" network in docker-compose.yml (fixed subnet).
-      - targets: ["172.31.250.1:9100"]
+      - targets: ["10.250.250.1:9100"]
         labels:
           instance: docker-host
 

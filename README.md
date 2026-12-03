@@ -124,7 +124,7 @@ flowchart LR
     app["app :8080"]
     prom[Prometheus] -->|scrape /metrics| app
     prom --> cad[cAdvisor]
-    prom --> node["node-exporter<br/>(host netns, binds 172.31.250.1 only)"]
+    prom --> node["node-exporter<br/>(host netns, binds 10.250.250.1 only)"]
     prom -->|alerts| am[Alertmanager]
     alloy[Alloy] -->|container logs via| proxy["docker-socket-proxy<br/>(GET-only allow-list)"]
     cad --> proxy
@@ -438,7 +438,7 @@ All images are pinned to exact versions.
 
 | Service | Host access | Why it's needed and how it's limited |
 |---|---|---|
-| node-exporter | `network_mode: host`, `pid: host`; `/proc`, `/sys`, `/` read-only | Host metrics must come from the host's namespaces, otherwise it reports the container's own network interfaces. It **listens only on 172.31.250.1**, the gateway IP of the internal network, so it's not reachable from localhost, the LAN or the internet. |
+| node-exporter | `network_mode: host`, `pid: host`; `/proc`, `/sys`, `/` read-only | Host metrics must come from the host's namespaces, otherwise it reports the container's own network interfaces. It **listens only on 10.250.250.1**, the gateway IP of the internal network, so it's not reachable from localhost, the LAN or the internet. |
 | cAdvisor | read-only: `/sys`, `/proc` and `/var/lib/docker` (the last two under `/rootfs`), `/dev/disk`; `/dev/kmsg` + `CAP_SYSLOG` | Reads cgroup stats from `/sys`, per-container network from `/proc/<pid>/net/dev`, and container metadata from Docker's layer DB. `CAP_SYSLOG` lets it read OOM-kill events from the kernel log. **Not privileged**, and I didn't use the usual `/:/rootfs` mount of the whole host. Every metric the dashboards use was checked without them. |
 | docker-socket-proxy | `/var/run/docker.sock` read-only, host `docker` group | The only container that touches the socket. It runs as `nobody`, and accepts only requests from `alloy` and `cadvisor`, and only `GET` on a regex allow-list (containers, logs, stats, events, networks). `POST`/`DELETE`, exec and everything else get a 403. |
 | Alloy | none | Gets logs over HTTP from the proxy. It runs as its own non-root user (the image defaults to root only for direct socket access). |
