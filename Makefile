@@ -32,7 +32,29 @@ scan: image ## Scan the image with Trivy (fails on CRITICAL)
 
 .PHONY: hadolint
 hadolint: ## Lint the Dockerfile
-	docker run --rm -i hadolint/hadolint:v2.14.0 hadolint - < Dockerfile
+	docker run --rm -i hadolint/hadolint:v2.15.1 hadolint - < Dockerfile
+
+.PHONY: shellcheck
+shellcheck: ## Lint every tracked shell script
+	docker run --rm -v "$(CURDIR)":/mnt -w /mnt koalaman/shellcheck:v0.12.0 --severity=style $$(git ls-files '*.sh')
+
+# ------------------------------------------------------------------ terraform
+TF_STACKS := bootstrap global app modules/app_server
+
+.PHONY: tf-check
+tf-check: ## terraform fmt + validate all stacks (no AWS credentials needed)
+	terraform -chdir=terraform fmt -recursive -check -diff
+	@for s in $(TF_STACKS); do echo "== $$s"; terraform -chdir=terraform/$$s init -backend=false -input=false >/dev/null && terraform -chdir=terraform/$$s validate || exit 1; done
+
+.PHONY: tf-test
+tf-test: ## Offline terraform tests for the app_server module
+	terraform -chdir=terraform/modules/app_server init -backend=false -input=false >/dev/null
+	terraform -chdir=terraform/modules/app_server test
+
+.PHONY: tflint
+tflint: ## tflint with the AWS ruleset
+	docker run --rm -v "$(CURDIR)/terraform":/data -w /data --entrypoint sh ghcr.io/terraform-linters/tflint:v0.66.0 \
+	  -c "tflint --init --config=/data/.tflint.hcl >/dev/null && tflint --recursive --config=/data/.tflint.hcl"
 
 # -------------------------------------------------------------- local runtime
 .PHONY: up

@@ -19,6 +19,7 @@ env:
   HADOLINT_IMAGE: hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
   SHELLCHECK_IMAGE: koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
   ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+  TFLINT_IMAGE: ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc
   TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
   MIN_COVERAGE: "80"
 
@@ -173,6 +174,44 @@ jobs:
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
             -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" \
             image --no-progress --scanners vuln --severity CRITICAL --exit-code 1 devops-task:ci
+
+  terraform:
+    name: Terraform fmt, validate, lint & test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform -chdir=terraform fmt -recursive -check -diff
+
+      - name: terraform validate (all stacks, no backend / no credentials)
+        run: |
+          for stack in bootstrap global app modules/app_server; do
+            echo "::group::${stack}"
+            terraform -chdir="terraform/${stack}" init -backend=false -input=false
+            terraform -chdir="terraform/${stack}" validate
+            echo "::endgroup::"
+          done
+
+      - name: terraform test (offline, plan-level assertions)
+        run: terraform -chdir=terraform/modules/app_server test
+
+      - name: tflint (with AWS ruleset)
+        env:
+          # tflint --init downloads the ruleset via the GitHub API; unauthenticated
+          # calls share the runner IP's 60 req/h limit and fail at random.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          docker run --rm -e GITHUB_TOKEN -v "$PWD/terraform:/data" -w /data --entrypoint sh "$TFLINT_IMAGE" \
+            -c "tflint --init --config=/data/.tflint.hcl && tflint --recursive --config=/data/.tflint.hcl"
 
   iac-scan:
     name: Trivy misconfiguration scan (IaC, Dockerfile, k8s)
