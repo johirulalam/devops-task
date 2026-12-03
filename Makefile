@@ -76,9 +76,12 @@ env: ## Create .env and git-ignored secret files (random Grafana password) if mi
 	@test -s secrets/grafana_admin_password || { \
 	  head -c 18 /dev/urandom | base64 | tr -d '/+=\n' > secrets/grafana_admin_password; \
 	  echo "created secrets/grafana_admin_password"; }
-	@test -f secrets/alert_webhook_url || { \
-	  printf '%s' "$${ALERT_DISCORD_WEBHOOK_URL:-}" > secrets/alert_webhook_url; \
-	  echo "created secrets/alert_webhook_url (set ALERT_DISCORD_WEBHOOK_URL to fill it)"; }
+	@if [ -n "$${ALERT_DISCORD_WEBHOOK_URL:-}" ]; then \
+	  printf '%s' "$${ALERT_DISCORD_WEBHOOK_URL}" > secrets/alert_webhook_url; \
+	  echo "wrote secrets/alert_webhook_url (restart alertmanager to pick it up)"; \
+	elif [ ! -f secrets/alert_webhook_url ]; then \
+	  : > secrets/alert_webhook_url; \
+	  echo "created empty secrets/alert_webhook_url (alerts are not delivered until it holds a Discord webhook URL)"; fi
 	@chmod 644 secrets/grafana_admin_password secrets/alert_webhook_url
 
 .PHONY: monitoring-up
@@ -88,6 +91,15 @@ monitoring-up: env ## Start the app + full observability stack
 .PHONY: monitoring-down
 monitoring-down: ## Stop the app and the observability stack
 	docker compose --profile monitoring down
+
+.PHONY: alert-test
+alert-test: ## Send a test alert through Alertmanager to Discord (resolves after 3 minutes)
+	docker compose --profile monitoring exec -T alertmanager amtool --alertmanager.url=http://localhost:9093 \
+	  alert add 'alertname="AlertDeliveryTest"' 'severity="warning"' \
+	  --annotation='summary="Test alert from make alert-test"' \
+	  --annotation='description="Alertmanager can reach the webhook. This resolves by itself in 3 minutes."' \
+	  --start="$$(date -u +%FT%TZ)" --end="$$(date -u -d '+3 min' +%FT%TZ)"
+	@echo "sent; it shows up in Discord after the 30s group wait"
 
 .PHONY: promtool
 promtool: ## Check Prometheus config/rules and run the alert unit tests
