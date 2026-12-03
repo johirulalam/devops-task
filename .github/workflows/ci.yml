@@ -205,8 +205,12 @@ jobs:
         run: terraform -chdir=terraform/modules/app_server test
 
       - name: tflint (with AWS ruleset)
+        env:
+          # tflint --init downloads the ruleset via the GitHub API; unauthenticated
+          # calls share the runner IP's 60 req/h limit and fail at random.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          docker run --rm -v "$PWD/terraform:/data" -w /data --entrypoint sh "$TFLINT_IMAGE" \
+          docker run --rm -e GITHUB_TOKEN -v "$PWD/terraform:/data" -w /data --entrypoint sh "$TFLINT_IMAGE" \
             -c "tflint --init --config=/data/.tflint.hcl && tflint --recursive --config=/data/.tflint.hcl"
 
   iac-scan:
