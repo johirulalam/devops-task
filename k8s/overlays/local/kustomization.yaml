@@ -5,6 +5,13 @@ kind: Kustomization
 
 namespace: devops-task
 
+# The base's labels don't reach objects generated here (the Secret), so set
+# part-of again: kind-up.sh uses it to clean up when switching to Helm.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: devops-task
+    includeSelectors: false
+
 resources:
   - namespace.yaml
   - traefik-rbac.yaml
