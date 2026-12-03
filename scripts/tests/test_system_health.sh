@@ -59,5 +59,37 @@ assert_eq "rotation keeps at most 2 old files" "health_log.txt health_log.txt.1 
 
 assert_eq "--quiet prints nothing" "" "$(run --quiet >/dev/null; cat "${WORK}/out")"
 
+# Webhook: a fake curl records what it was given. Messages go out only when
+# the overall status changes, and the URL never appears in curl's arguments.
+mkdir -p "${WORK}/bin"
+cat >"${WORK}/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+{ printf 'ARGS %s\n' "$*"; cat; } >>"${CURL_LOG}"
+EOF
+chmod +x "${WORK}/bin/curl"
+export CURL_LOG="${WORK}/curl.log"
+: >"${CURL_LOG}"
+OK_ARGS=(--cpu 100 --cpu-crit 100 --mem 100 --mem-crit 100 --disk 100 --disk-crit 100 --load 1000 --load-crit 1000)
+WARN_ARGS=(--disk 0 --disk-crit 100 --mem 100 --mem-crit 100 --cpu 100 --cpu-crit 100 --load 1000 --load-crit 1000)
+hook() { PATH="${WORK}/bin:${PATH}" HEALTH_WEBHOOK_URL="$1" run --log-file "${WORK}/hook.log" "${@:2}" >/dev/null; }
+payload() { grep '^ARGS' "${CURL_LOG}" | sed -n "${1}p" | sed 's/^ARGS .* -d //; s/ --config -$//'; }
+DISCORD=https://discord.com/api/webhooks/123/secret-token
+rm -f "${WORK}/hook.log.state"
+hook "${DISCORD}" "${OK_ARGS[@]}"
+assert_eq "no webhook call while status stays OK" 0 "$(grep -c '^ARGS' "${CURL_LOG}" || true)"
+hook "${DISCORD}" "${WARN_ARGS[@]}"
+hook "${DISCORD}" "${WARN_ARGS[@]}"
+assert_eq "one webhook call for OK -> WARNING, none for the repeat" 1 "$(grep -c '^ARGS' "${CURL_LOG}")"
+assert_eq "Discord payload uses content with bold host" true \
+  "$(payload 1 | jq -e '.content | test("^\\*\\*.+\\*\\* health changed OK -> WARNING\n\\[WARNING\\] Disk")')"
+assert_eq "webhook token is not in curl's arguments" 0 "$(grep -c 'secret-token' <(grep '^ARGS' "${CURL_LOG}") || true)"
+assert_eq "webhook URL is passed on stdin" 1 "$(grep -c '^url = "https://discord.com/api/webhooks/123/secret-token"$' "${CURL_LOG}")"
+hook "${DISCORD}" "${OK_ARGS[@]}"
+assert_eq "recovery WARNING -> OK is reported" 2 "$(grep -c '^ARGS' "${CURL_LOG}")"
+rm -f "${WORK}/hook.log.state" "${CURL_LOG}"
+hook https://hooks.slack.com/services/T/B/x "${WARN_ARGS[@]}"
+assert_eq "Slack payload uses text" true \
+  "$(payload 1 | jq -e '.text | test("^\\*[^*].+\\* health changed OK -> WARNING")')"
+
 printf '\n%d passed, %d failed\n' "${PASS}" "${FAIL}"
 ((FAIL == 0))
