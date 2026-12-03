@@ -235,8 +235,11 @@ services:
       - /sys:/sys:ro
       - /var/lib/docker:/var/lib/docker:ro
       - /dev/disk:/dev/disk:ro
+    # OOM-kill events are read from the kernel log: that needs the device
+    # and CAP_SYSLOG (read-only access to dmesg), nothing more.
     devices:
-      - /dev/kmsg # OOM-kill events
+      - /dev/kmsg
+    cap_add: [SYSLOG]
     # cAdvisor registers its Docker integration once at start-up, so the
     # proxy must be up first or container names/labels would be missing.
     depends_on:
