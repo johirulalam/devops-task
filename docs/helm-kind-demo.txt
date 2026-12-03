@@ -1,0 +1,57 @@
+# scripts/k8s/helm-demo.sh on kind (single node), 2026-12-03
+# A request every 100 ms through the Traefik Ingress during each step.
+
+# Building 1.1.0 and loading it into kind
+Image: "devops-task:1.1.0" with ID "sha256:cf379b10a4254d79f3f4f55b42996bfa5593b77e90cf701b91c7a530ef89149d" not yet present on node "devops-task-control-plane", loading...
+REVISION	UPDATED                 	STATUS  	CHART            	APP VERSION	DESCRIPTION     
+1       	Thu Dec  3 17:46:06 2026	deployed	devops-task-0.1.0	1.0.0      	Install complete
+
+# 1. Upgrade to 1.1.0
+
+$ helm upgrade devops-task charts/devops-task --set image.tag=1.1.0 --timeout 3m --rollback-on-failure
+Release "devops-task" has been upgraded. Happy Helming!
+NAME: devops-task
+LAST DEPLOYED: Thu Dec  3 17:47:48 2026
+NAMESPACE: devops-task
+STATUS: deployed
+REVISION: 2
+DESCRIPTION: Upgrade complete
+TEST SUITE: None
+NOTES:
+devops-task 1.1.0 is deployed to devops-task (revision 2).
+
+  kubectl -n devops-task rollout status deploy/devops-task
+  curl http://devops-task.localtest.me/health
+  kubectl -n devops-task port-forward svc/devops-task 8082:80
+
+Roll back to the previous revision:
+  helm -n devops-task rollback devops-task
+
+[upgrade to 1.1.0] requests: 148, failed (non-200): 0, versions served: 1.0.0=83 1.1.0=65 
+
+# 2. Upgrade to an image that does not exist: pods never become ready,
+#    maxUnavailable=0 keeps the old ones serving, Helm rolls back on timeout
+
+$ helm upgrade devops-task charts/devops-task --set image.tag=does-not-exist --timeout 60s --rollback-on-failure
+level=WARN msg="upgrade failed" name=devops-task error="resource Deployment/devops-task/devops-task not ready. status: InProgress, message: Updated: 1/2\ncontext deadline exceeded"
+Error: UPGRADE FAILED: release devops-task failed, and has been rolled back due to rollback-on-failure being set: resource Deployment/devops-task/devops-task not ready. status: InProgress, message: Updated: 1/2
+context deadline exceeded
+(helm upgrade failed and rolled back, as expected)
+deployment "devops-task" successfully rolled out
+
+[failed upgrade + automatic rollback] requests: 582, failed (non-200): 0, versions served: 1.1.0=582 
+
+# 3. Manual rollback to revision 1
+
+$ helm rollback devops-task 1
+Rollback was a success! Happy Helming!
+deployment "devops-task" successfully rolled out
+
+[helm rollback to revision 1] requests: 190, failed (non-200): 0, versions served: 1.0.0=91 1.1.0=99 
+
+REVISION	UPDATED                 	STATUS    	CHART            	APP VERSION	DESCRIPTION                                                                                                                   
+1       	Thu Dec  3 17:46:06 2026	superseded	devops-task-0.1.0	1.0.0      	Install complete                                                                                                              
+2       	Thu Dec  3 17:47:48 2026	superseded	devops-task-0.1.0	1.0.0      	Upgrade complete                                                                                                              
+3       	Thu Dec  3 17:48:03 2026	failed    	devops-task-0.1.0	1.0.0      	Upgrade "devops-task" failed: resource Deployment/devops-task/devops-task not ready. status: InProgress, message: Updated: ...
+4       	Thu Dec  3 17:49:05 2026	superseded	devops-task-0.1.0	1.0.0      	Rollback to 2                                                                                                                 
+5       	Thu Dec  3 17:49:14 2026	deployed  	devops-task-0.1.0	1.0.0      	Rollback to 1                                                                                                                 
