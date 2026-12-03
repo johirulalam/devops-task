@@ -1,0 +1,10 @@
+# /etc/cron.d/system-health - alternative to the systemd timer.
+# Runs every 5 minutes as the unprivileged 'healthcheck' user, which must own
+# /var/log/system-health:
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin healthcheck
+#   sudo install -d -o healthcheck -g healthcheck -m 0750 /var/log/system-health
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# HEALTH_WEBHOOK_URL=https://hooks.slack.com/services/XXX/YYY/ZZZ
+
+*/5 * * * * healthcheck /usr/local/bin/system_health.sh --quiet --log-file /var/log/system-health/health_log.txt

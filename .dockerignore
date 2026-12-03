@@ -1,0 +1,8 @@
+# Allow-list: the build only needs the Go module. Everything else (git
+# history, IaC, manifests, docs, local secrets) stays out of the context,
+# which keeps builds fast and avoids leaking files into image layers.
+*
+!app/
+app/**/*_test.go
+app/coverage.*
+app/.golangci.yml

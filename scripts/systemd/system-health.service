@@ -1,0 +1,36 @@
+# /etc/systemd/system/system-health.service
+# Triggered every 5 minutes by system-health.timer.
+[Unit]
+Description=Collect host health metrics (system_health.sh)
+Documentation=https://github.com/johirulalam/devops-task#step-6-linux-automation
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/system_health.sh --quiet --log-file /var/log/system-health/health_log.txt
+# Optional overrides: HEALTH_WEBHOOK_URL=..., HEALTH_DISK_WARN=75, ...
+EnvironmentFile=-/etc/default/system-health
+
+# Exit 1 (WARNING) is a valid health result, not a failure of the unit.
+# Exit 2 (CRITICAL) and 3 (UNKNOWN) mark the unit failed, so they appear in
+# `systemctl --failed` / node-exporter's systemd collector and can drive OnFailure=.
+SuccessExitStatus=1
+
+# Least privilege: throwaway UID, no root needed to read /proc or run df/ps.
+DynamicUser=yes
+LogsDirectory=system-health
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+TimeoutStartSec=60
