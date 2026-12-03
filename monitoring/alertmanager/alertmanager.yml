@@ -1,6 +1,6 @@
 # Alertmanager: groups, de-duplicates and routes Prometheus alerts.
-# The Discord webhook URL is a secret file (from ALERT_DISCORD_WEBHOOK_URL in
-# .env via a compose secret), never committed. For Slack, swap the receiver
+# The Discord webhook URL is a git-ignored secret file (secrets/alert_webhook_url,
+# written by `make env` from ALERT_DISCORD_WEBHOOK_URL), never committed. For Slack, swap the receiver
 # for:  slack_configs: [{ api_url_file: /run/secrets/alert_webhook_url, channel: "#alerts" }]
 global:
   resolve_timeout: 5m
@@ -35,4 +35,5 @@ receivers:
         message: |-
           {{ range .Alerts }}**{{ .Labels.severity | toUpper }}** {{ .Annotations.summary }}
           {{ .Annotations.description }}
-          {{ end }}
+          {{ if .Annotations.runbook }}Runbook: {{ .Annotations.runbook }}
+          {{ end }}{{ end }}
