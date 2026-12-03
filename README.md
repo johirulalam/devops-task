@@ -500,9 +500,22 @@ almost no traffic.
 Critical alerts go to Discord within ~10 s and repeat hourly. Warnings are batched and repeat every 4 h. If
 `AppInstanceDown` is firing, the app's error and latency alerts are suppressed, because they're symptoms of the same thing.
 
-To get notifications, put a Discord webhook URL into `secrets/alert_webhook_url` and restart Alertmanager. For Slack,
-swap the receiver to `slack_configs` with the same file. While the file is empty, alerts still show up in Prometheus and
-Alertmanager, and Alertmanager logs that it couldn't deliver them.
+Alerts go to a `#devops-alerts` channel through a Discord webhook (channel settings → Integrations → Webhooks). To
+wire up your own channel:
+
+```bash
+ALERT_DISCORD_WEBHOOK_URL='https://discord.com/api/webhooks/...' make env   # writes secrets/alert_webhook_url
+docker compose --profile monitoring restart alertmanager
+make alert-test                                                            # test alert, resolves after 3 min
+```
+
+Each message carries the summary, the description and, where there is one, a runbook link. Resolved alerts get a
+message too. This is the error-spike alert from the walkthrough below, as it arrived:
+
+![Discord: AppHighErrorRate firing and resolved](docs/images/discord-alerts.png)
+
+For Slack, swap the receiver to `slack_configs` with the same file. While the file is empty, alerts still show up in
+Prometheus and Alertmanager; they just aren't delivered anywhere.
 
 #### Runbook: app down
 
@@ -549,9 +562,10 @@ HEALTH_WEBHOOK_URL=https://discord.com/api/webhooks/... scripts/system_health.sh
 - **Exit codes:** `0` OK, `1` WARNING, `2` CRITICAL, `3` UNKNOWN (the script itself failed).
 - **Logging:** the log rotates at 1 MiB, keeping 5 files, with `flock` so overlapping runs can't corrupt it.
 - **Notifications:** with `HEALTH_WEBHOOK_URL` set, it posts to Slack/Discord only when the overall status **changes**
-  (OK → WARNING, CRITICAL → OK). It doesn't post on every run.
+  (OK → WARNING, CRITICAL → OK). It doesn't post on every run. The URL is handed to curl on stdin, so the webhook
+  token never shows up in `ps`.
 - **Robustness:** `df` is wrapped in a timeout so a hung NFS mount can't hang the script. It is shellcheck-clean,
-  and `scripts/tests/test_system_health.sh` has 13 tests.
+  and `scripts/tests/test_system_health.sh` has 20 tests, including the webhook behaviour (with a fake curl).
 
 Run it every 5 minutes with the **systemd timer** (preferred):
 
