@@ -63,7 +63,7 @@ func run(ctx context.Context, getenv func(string) string, out io.Writer) error {
 	}
 	logger.Info("starting",
 		"port", cfg.Port,
-		"log_level", cfg.LogLevel.String(),
+		"log_level", levelName(cfg.LogLevel),
 		"metrics_auth", cfg.MetricsToken != "",
 		"fault_injection", cfg.EnableFaultInjection,
 		"commit", info.Commit,
