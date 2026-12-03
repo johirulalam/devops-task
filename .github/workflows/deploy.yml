@@ -1,0 +1,143 @@
+# Deploys an already-published image tag to the EC2 host of one environment
+# via AWS Systems Manager (no SSH, no inbound port 22), smoke-tests it from
+# outside, and rolls back to the previous tag automatically on failure.
+#
+# Called by release.yml, or run manually (Actions -> Deploy -> Run workflow)
+# to promote or roll back to any existing tag.
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      image_tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [staging, production]
+        required: true
+      image_tag:
+        description: Existing image tag to deploy (e.g. 1.0.42 or sha-abc1234)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.image_tag }} to ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ steps.target.outputs.url }}
+    # Serialise deploys per environment; never cancel one half-way.
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      # Inputs are passed through env, never interpolated into scripts, so a
+      # crafted tag cannot inject shell (it is also regex-validated below).
+      TARGET_ENV: ${{ inputs.environment }}
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      PROJECT: ${{ vars.PROJECT_NAME || 'devops-task' }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'devops-task' }}
+    steps:
+      - name: Validate inputs
+        run: |
+          [[ $TARGET_ENV =~ ^(staging|production)$ ]] || { echo "::error::bad environment"; exit 1; }
+          [[ $IMAGE_TAG =~ ^([0-9]+\.[0-9]+\.[0-9]+|sha-[0-9a-f]{7,40})$ ]] || { echo "::error::bad image tag '$IMAGE_TAG'"; exit 1; }
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-deploy-${{ inputs.environment }}-${{ github.run_id }}
+
+      - name: Resolve target instance and image
+        id: target
+        run: |
+          read -r instance_id public_dns < <(aws ec2 describe-instances \
+            --filters "Name=tag:Project,Values=${PROJECT}" "Name=tag:Environment,Values=${TARGET_ENV}" \
+                      "Name=instance-state-name,Values=running" \
+            --query 'Reservations[].Instances[] | sort_by(@, &LaunchTime) | [-1].[InstanceId, PublicDnsName]' \
+            --output text)
+          if [[ -z $instance_id || $instance_id == None ]]; then
+            echo "::error::No running instance tagged Project=${PROJECT}, Environment=${TARGET_ENV}"
+            exit 1
+          fi
+          account=$(aws sts get-caller-identity --query Account --output text)
+          image="${account}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          # Fail fast if the tag was never pushed (typo, or a GHCR-only build).
+          aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids "imageTag=${IMAGE_TAG}" >/dev/null
+          {
+            echo "instance_id=${instance_id}"
+            echo "url=http://${public_dns}"
+            echo "image=${image}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Deploying ${image} to ${instance_id} (${public_dns})"
+
+      - name: Deploy via SSM Run Command
+        id: deploy
+        env:
+          INSTANCE_ID: ${{ steps.target.outputs.instance_id }}
+          IMAGE: ${{ steps.target.outputs.image }}
+        run: |
+          # deploy-app.sh (installed by Terraform user data) pulls the image,
+          # replaces the container, waits for /health on the host and restores
+          # the previous image itself if the new one never becomes healthy.
+          ssm_run() {
+            local cmd_id status
+            cmd_id=$(aws ssm send-command \
+              --instance-ids "$INSTANCE_ID" \
+              --document-name AWS-RunShellScript \
+              --comment "${GITHUB_REPOSITORY} run ${GITHUB_RUN_ID}: $1" \
+              --parameters "$(jq -cn --arg c "$1" '{commands: [$c], executionTimeout: ["300"]}')" \
+              --query Command.CommandId --output text)
+            # Poll up to 5 minutes (the built-in waiter gives up after ~100s).
+            for _ in $(seq 1 60); do
+              status=$(aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$INSTANCE_ID" \
+                --query Status --output text 2>/dev/null || echo Pending)
+              case $status in Pending | InProgress | Delayed) sleep 5 ;; *) break ;; esac
+            done
+            echo "SSM command ${cmd_id}: ${status}"
+            aws ssm get-command-invocation --command-id "$cmd_id" --instance-id "$INSTANCE_ID" \
+              --query '[StandardOutputContent, StandardErrorContent]' --output text
+            [[ $status == Success ]]
+          }
+          declare -f ssm_run > "$RUNNER_TEMP/ssm_run.sh"
+          ssm_run "/usr/local/bin/deploy-app.sh deploy '${IMAGE}'"
+
+      - name: Smoke test from outside (/health and version)
+        id: smoke
+        env:
+          URL: ${{ steps.target.outputs.url }}
+        run: |
+          # Goes through the security group and public network path, which the
+          # on-host check cannot cover.
+          curl -fsS --retry 10 --retry-delay 3 --retry-all-errors --max-time 5 "${URL}/health" | jq -e '.status == "ok"'
+          got=$(curl -fsS --max-time 5 "${URL}/" | jq -r .version)
+          if [[ $got != "$IMAGE_TAG" && $IMAGE_TAG != sha-* ]]; then
+            echo "::error::Expected version ${IMAGE_TAG}, got ${got}"
+            exit 1
+          fi
+          echo "Smoke test passed: ${URL} serves version ${got}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Roll back to previous image
+        if: failure() && steps.deploy.outcome == 'success' && steps.smoke.outcome == 'failure'
+        env:
+          INSTANCE_ID: ${{ steps.target.outputs.instance_id }}
+        run: |
+          # shellcheck source=/dev/null
+          source "$RUNNER_TEMP/ssm_run.sh"
+          ssm_run "/usr/local/bin/deploy-app.sh rollback"
+          echo "::error::Smoke test failed; rolled back ${TARGET_ENV} to the previous image" | tee -a "$GITHUB_STEP_SUMMARY"
