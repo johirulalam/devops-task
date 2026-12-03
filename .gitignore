@@ -1,0 +1,38 @@
+# Go
+app/coverage.out
+app/coverage.html
+/bin/
+*.test
+
+# Local secrets / env files (examples are committed as *.example)
+.env
+*.env
+!*.env.example
+secrets/
+k8s/overlays/*/secrets.env
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Health script runtime output
+health_log.txt
+health_log.txt.*
+*.lock
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
