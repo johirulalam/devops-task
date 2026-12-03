@@ -1,0 +1,136 @@
+# Alerting rules. Every threshold and `for` duration is explained in
+# README.md#alerting-rules. Unit-tested in ../tests/alerts_test.yml (promtool).
+#
+# Conventions:
+#   severity=critical  user-facing impact now -> page
+#   severity=warning   will become a problem if ignored -> ticket/chat
+# User-facing traffic excludes /health and /metrics (probes and scrapes would
+# otherwise dilute error ratios and latency percentiles).
+
+groups:
+  - name: app
+    rules:
+      - alert: AppInstanceDown
+        # 4 consecutive failed scrapes (15s interval): rides out a normal
+        # restart/redeploy, still pages within ~1-2 minutes of a real outage.
+        expr: up{job="app"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "devops-task instance {{ $labels.instance }} is down"
+          description: "Prometheus has not been able to scrape {{ $labels.instance }} for more than 1 minute."
+          runbook: "https://github.com/johirulalam/devops-task#runbook-app-down"
+
+      - alert: AppHighErrorRate
+        # >5% of user requests failing with 5xx over 5m, sustained for 5m.
+        # The request-rate guard (>0.1 rps) stops a single failed request at
+        # low traffic from paging anyone.
+        expr: |
+          (
+            sum by (job) (rate(http_request_errors_total{job="app", route!~"/health|/metrics"}[5m]))
+            /
+            sum by (job) (rate(http_requests_total{job="app", route!~"/health|/metrics"}[5m]))
+          ) > 0.05
+          and
+          sum by (job) (rate(http_requests_total{job="app", route!~"/health|/metrics"}[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High 5xx error rate on devops-task ({{ $value | humanizePercentage }})"
+          description: "More than 5% of requests returned 5xx over the last 5 minutes. Check the Application dashboard's error logs panel."
+
+      - alert: AppHighLatencyP95
+        # p95 above 500ms for 10m: slower than our latency objective but not
+        # an outage, so warning; 10m filters out short GC/noisy-neighbour blips.
+        expr: |
+          histogram_quantile(0.95,
+            sum by (job, le) (rate(http_request_duration_seconds_bucket{job="app", route!~"/health|/metrics"}[5m]))
+          ) > 0.5
+          and
+          sum by (job) (rate(http_request_duration_seconds_count{job="app", route!~"/health|/metrics"}[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "devops-task p95 latency is {{ $value | humanizeDuration }}"
+          description: "95th percentile latency has been above 500ms for 10 minutes."
+
+  - name: host
+    rules:
+      - alert: HostDiskUsageHigh
+        # 80% leaves time to act (clean up / resize) before services fail;
+        # 10m avoids alerting on short-lived temp files.
+        expr: |
+          (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs|fuse.*"}
+             / node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs|fuse.*"}) > 0.80
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} is {{ $value | humanizePercentage }} full"
+          description: "Filesystem {{ $labels.mountpoint }} ({{ $labels.device }}) on {{ $labels.instance }} is above 80%."
+
+      - alert: HostDiskUsageCritical
+        expr: |
+          (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs|fuse.*"}
+             / node_filesystem_size_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs|fuse.*"}) > 0.90
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disk {{ $labels.mountpoint }} is {{ $value | humanizePercentage }} full"
+          description: "Filesystem {{ $labels.mountpoint }} on {{ $labels.instance }} is above 90%; writes (logs, Docker, Prometheus TSDB) will start failing soon."
+
+      - alert: HostHighCpuUsage
+        # Sustained saturation only: 15m at >90% means real capacity pressure,
+        # not a build or a cron job.
+        expr: 100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 90
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU usage on {{ $labels.instance }} is {{ $value | printf \"%.0f\" }}%"
+          description: "Host CPU has been above 90% for 15 minutes."
+
+      - alert: HostMemoryLow
+        # MemAvailable < 10% for 10m: the OOM killer is close.
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Available memory on {{ $labels.instance }} is {{ $value | humanizePercentage }}"
+          description: "Less than 10% of memory has been available for 10 minutes."
+
+  - name: containers
+    rules:
+      - alert: ContainerMemoryNearLimit
+        # Working set (what the OOM killer looks at) above 90% of the
+        # container's own limit for 5m. Containers without a limit (limit=0)
+        # are excluded by the "> 0" filter.
+        expr: |
+          (
+            container_memory_working_set_bytes{name!=""}
+            / (container_spec_memory_limit_bytes{name!=""} > 0)
+          ) > 0.90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Container {{ $labels.name }} is at {{ $value | humanizePercentage }} of its memory limit"
+          description: "{{ $labels.name }} will be OOM-killed if usage keeps growing. Raise the limit or investigate a leak."
+
+  - name: monitoring
+    rules:
+      - alert: ScrapeTargetDown
+        # Any other target (exporters, Loki, Alloy...) missing for 5m: we are
+        # partly blind. Warning, because the app itself is covered above.
+        expr: up{job!="app"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scrape target {{ $labels.job }}/{{ $labels.instance }} is down"
+          description: "Prometheus cannot scrape {{ $labels.job }}; dashboards and alerts depending on it are blind."

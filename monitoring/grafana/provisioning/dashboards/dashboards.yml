@@ -1,0 +1,13 @@
+# Load every dashboard JSON from the repository (monitoring/grafana/dashboards).
+apiVersion: 1
+
+providers:
+  - name: devops-task
+    folder: DevOps Task
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false # the JSON in git is the source of truth
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

@@ -1,0 +1,90 @@
+// Grafana Alloy: collect logs from every container via Docker service
+// discovery and ship them to Loki.
+//
+// Label policy (kept deliberately small; every label value combination is a
+// separate Loki stream):
+//   service, container, compose_project  - bounded by the number of containers
+//   level                                - app only: debug|info|warn|error
+// High-cardinality fields (path, request_id, status, method, route, duration)
+// become *structured metadata*: filterable in LogQL ({service="app"} | path="/")
+// without creating new streams or bloating the index.
+
+// Docker API access goes through the read-only socket proxy, never the raw socket.
+discovery.docker "containers" {
+  host             = "tcp://docker-socket-proxy:2375"
+  refresh_interval = "15s"
+}
+
+discovery.relabel "containers" {
+  targets = []
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "compose_project"
+  }
+}
+
+loki.source.docker "containers" {
+  host             = "tcp://docker-socket-proxy:2375"
+  targets          = discovery.docker.containers.targets
+  relabel_rules    = discovery.relabel.containers.rules
+  refresh_interval = "5s"
+  forward_to       = [loki.process.containers.receiver]
+}
+
+loki.process "containers" {
+  // The app logs one JSON object per line (log/slog).
+  stage.match {
+    selector = "{service=\"app\"}"
+
+    stage.json {
+      expressions = {
+        ts         = "time",
+        level      = "level",
+        method     = "method",
+        path       = "path",
+        route      = "route",
+        status     = "status",
+        request_id = "request_id",
+      }
+    }
+
+    // Use the app's own timestamp rather than the time Alloy read the line.
+    stage.timestamp {
+      source = "ts"
+      format = "RFC3339Nano"
+    }
+
+    // The only extra index label: 4 possible values.
+    stage.labels {
+      values = { level = "" }
+    }
+
+    stage.structured_metadata {
+      values = {
+        method     = "",
+        path       = "",
+        route      = "",
+        status     = "",
+        request_id = "",
+      }
+    }
+  }
+
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

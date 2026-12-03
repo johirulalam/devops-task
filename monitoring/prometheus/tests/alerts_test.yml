@@ -1,0 +1,112 @@
+# promtool test rules monitoring/prometheus/tests/alerts_test.yml
+rule_files:
+  - ../rules/alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: app down fires after 1 minute, not before
+    interval: 15s
+    input_series:
+      - series: 'up{job="app", instance="app:8080"}'
+        values: "1 1 0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: AppInstanceDown
+        exp_alerts: []
+      - eval_time: 1m45s
+        alertname: AppInstanceDown
+        exp_alerts:
+          - exp_labels: { severity: critical, job: app, instance: "app:8080" }
+            exp_annotations:
+              summary: "devops-task instance app:8080 is down"
+              description: "Prometheus has not been able to scrape app:8080 for more than 1 minute."
+              runbook: "https://github.com/johirulalam/devops-task#runbook-app-down"
+
+  - name: 10% errors at 2 rps fires; probe traffic is ignored
+    interval: 1m
+    input_series:
+      # 120 req/min on "/" of which 12 are 5xx (10%).
+      - series: 'http_requests_total{job="app", route="/", method="GET", status="200"}'
+        values: "0+108x15"
+      - series: 'http_requests_total{job="app", route="/", method="GET", status="500"}'
+        values: "0+12x15"
+      - series: 'http_request_errors_total{job="app", route="/", method="GET"}'
+        values: "0+12x15"
+      # Lots of healthy probe traffic must not hide the user-facing errors.
+      - series: 'http_requests_total{job="app", route="/health", method="GET", status="200"}'
+        values: "0+6000x15"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: AppHighErrorRate
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: AppHighErrorRate
+        exp_alerts:
+          - exp_labels: { severity: critical, job: app }
+            exp_annotations:
+              summary: "High 5xx error rate on devops-task (10%)"
+              description: "More than 5% of requests returned 5xx over the last 5 minutes. Check the Application dashboard's error logs panel."
+
+  - name: one error at very low traffic does not page
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="app", route="/", method="GET", status="500"}'
+        values: "0+1x15"
+      - series: 'http_request_errors_total{job="app", route="/", method="GET"}'
+        values: "0+1x15"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: AppHighErrorRate
+        exp_alerts: []
+
+  - name: disk above 80 percent warns, above 90 percent is critical
+    interval: 1m
+    input_series:
+      - series: 'node_filesystem_size_bytes{instance="docker-host", mountpoint="/", device="/dev/nvme0n1p2", fstype="ext4"}'
+        values: "100x20"
+      - series: 'node_filesystem_avail_bytes{instance="docker-host", mountpoint="/", device="/dev/nvme0n1p2", fstype="ext4"}'
+        values: "15x20"
+      - series: 'node_filesystem_size_bytes{instance="docker-host", mountpoint="/data", device="/dev/sdb1", fstype="xfs"}'
+        values: "100x20"
+      - series: 'node_filesystem_avail_bytes{instance="docker-host", mountpoint="/data", device="/dev/sdb1", fstype="xfs"}'
+        values: "5x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HostDiskUsageHigh
+        exp_alerts:
+          - exp_labels: { severity: warning, instance: docker-host, mountpoint: /, device: /dev/nvme0n1p2, fstype: ext4 }
+            exp_annotations:
+              summary: "Disk / is 85% full"
+              description: "Filesystem / (/dev/nvme0n1p2) on docker-host is above 80%."
+          - exp_labels: { severity: warning, instance: docker-host, mountpoint: /data, device: /dev/sdb1, fstype: xfs }
+            exp_annotations:
+              summary: "Disk /data is 95% full"
+              description: "Filesystem /data (/dev/sdb1) on docker-host is above 80%."
+      - eval_time: 15m
+        alertname: HostDiskUsageCritical
+        exp_alerts:
+          - exp_labels: { severity: critical, instance: docker-host, mountpoint: /data, device: /dev/sdb1, fstype: xfs }
+            exp_annotations:
+              summary: "Disk /data is 95% full"
+              description: "Filesystem /data on docker-host is above 90%; writes (logs, Docker, Prometheus TSDB) will start failing soon."
+
+  - name: container memory near its limit; unlimited containers ignored
+    interval: 1m
+    input_series:
+      - series: 'container_memory_working_set_bytes{name="devops-task-app"}'
+        values: "120x10"
+      - series: 'container_spec_memory_limit_bytes{name="devops-task-app"}'
+        values: "128x10"
+      - series: 'container_memory_working_set_bytes{name="no-limit"}'
+        values: "999x10"
+      - series: 'container_spec_memory_limit_bytes{name="no-limit"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: ContainerMemoryNearLimit
+        exp_alerts:
+          - exp_labels: { severity: warning, name: devops-task-app }
+            exp_annotations:
+              summary: "Container devops-task-app is at 93.75% of its memory limit"
+              description: "devops-task-app will be OOM-killed if usage keeps growing. Raise the limit or investigate a leak."
