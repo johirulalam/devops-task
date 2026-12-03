@@ -1,0 +1,216 @@
+# Release pipeline for main:
+#   CI gates -> multi-arch build -> push (GHCR + ECR) -> sign/SBOM -> tag
+#   -> deploy staging (smoke test, auto-rollback) -> deploy production
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One release at a time; never cancel a release that may be mid-deploy.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: devops-task
+
+jobs:
+  ci:
+    name: CI gates
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      security-events: write
+
+  version:
+    name: Compute version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      minor: ${{ steps.v.outputs.minor }}
+      short_sha: ${{ steps.v.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        # MAJOR.MINOR is human-owned (VERSION file, bumped in a PR for
+        # features/breaking changes); PATCH is the monotonically increasing
+        # run number, so every main build gets a unique, sortable semver.
+        run: |
+          minor=$(tr -d '[:space:]' < VERSION)
+          [[ $minor =~ ^[0-9]+\.[0-9]+$ ]] || { echo "::error::VERSION must be MAJOR.MINOR"; exit 1; }
+          version="${minor}.${GITHUB_RUN_NUMBER}"
+          {
+            echo "version=${version}"
+            echo "minor=${minor}"
+            echo "short_sha=${GITHUB_SHA::7}"
+          } >> "$GITHUB_OUTPUT"
+          echo "### Release ${version} (sha-${GITHUB_SHA::7})" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Build & push multi-arch image
+    needs: [ci, version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write   # push the vX.Y.Z git tag
+      packages: write   # push to GHCR
+      id-token: write   # OIDC: AWS role assumption + keyless cosign signing
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      MINOR: ${{ needs.version.outputs.minor }}
+      SHORT_SHA: ${{ needs.version.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # No QEMU needed: the Dockerfile cross-compiles from $BUILDPLATFORM and
+      # the arm64 runtime stage only COPYs files.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # AWS is optional: without the AWS_ROLE_ARN variable the image is only
+      # pushed to GHCR and the deploy jobs are skipped.
+      - name: Configure AWS credentials (GitHub OIDC, no static keys)
+        if: vars.AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-publish-${{ github.run_id }}
+
+      - name: Log in to Amazon ECR
+        if: vars.AWS_ROLE_ARN != ''
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - name: Compute image tags
+        id: tags
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY || 'devops-task' }}
+        run: |
+          ghcr="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${IMAGE_NAME}"
+          {
+            echo "ghcr=${ghcr}"
+            # Commit time, not wall-clock time, keeps the label reproducible.
+            echo "build_date=$(git log -1 --format=%cI)"
+            echo "list<<EOF"
+            # Immutable tags used for deploys and rollbacks...
+            echo "${ghcr}:${VERSION}"
+            echo "${ghcr}:sha-${SHORT_SHA}"
+            # ...plus moving convenience tags (never used for deploys).
+            echo "${ghcr}:${MINOR}"
+            echo "${ghcr}:latest"
+            if [ -n "${ECR_REGISTRY}" ]; then
+              # ECR repo has tag immutability on: immutable tags only.
+              echo "${ECR_REGISTRY}/${ECR_REPOSITORY}:${VERSION}"
+              echo "${ECR_REGISTRY}/${ECR_REPOSITORY}:sha-${SHORT_SHA}"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push (linux/amd64, linux/arm64)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.list }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            COMMIT=${{ env.SHORT_SHA }}
+            BUILD_DATE=${{ steps.tags.outputs.build_date }}
+          # Layer cache in the GitHub Actions cache backend; mode=max also
+          # caches intermediate (builder) layers, which is where the time goes.
+          cache-from: type=gha,scope=release
+          cache-to: type=gha,scope=release,mode=max
+          provenance: mode=max # SLSA provenance attestation
+          sbom: true           # SPDX SBOM attestation per platform
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign image (keyless, Sigstore/Fulcio via GitHub OIDC)
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          GHCR: ${{ steps.tags.outputs.ghcr }}
+        run: cosign sign --yes "${GHCR}@${DIGEST}"
+
+      - name: Generate SBOM (SPDX JSON)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ steps.tags.outputs.ghcr }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          artifact-name: sbom-${{ env.VERSION }}.spdx.json
+
+      - name: Attest SBOM to the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          GHCR: ${{ steps.tags.outputs.ghcr }}
+        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${GHCR}@${DIGEST}"
+
+      - name: Tag the release commit
+        run: |
+          git tag "v${VERSION}" "${GITHUB_SHA}"
+          git push origin "v${VERSION}"
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.tags.outputs.list }}
+        run: |
+          {
+            echo "### Published"
+            echo "Digest: \`${DIGEST}\`"
+            echo '```'
+            echo "${TAGS}"
+            echo '```'
+            echo "Verify: \`cosign verify ${{ steps.tags.outputs.ghcr }}@${DIGEST} --certificate-identity-regexp 'https://github.com/${GITHUB_REPOSITORY}/' --certificate-oidc-issuer https://token.actions.githubusercontent.com\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-staging:
+    name: Deploy to staging
+    needs: [version, publish]
+    if: vars.AWS_ROLE_ARN != ''
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: staging
+      image_tag: ${{ needs.version.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+
+  deploy-production:
+    name: Deploy to production
+    # Production only receives an image that already passed staging's smoke
+    # test. Add required reviewers on the "production" GitHub environment to
+    # turn this into a manual approval gate.
+    needs: [version, deploy-staging]
+    if: vars.AWS_ROLE_ARN != ''
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production
+      image_tag: ${{ needs.version.outputs.version }}
+    permissions:
+      contents: read
+      id-token: write

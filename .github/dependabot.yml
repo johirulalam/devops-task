@@ -1,0 +1,19 @@
+# Keep pinned versions/digests fresh without giving up reproducibility:
+# every bump arrives as a PR that must pass CI (including the Trivy gate).
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /app
+    schedule: { interval: weekly }
+    groups:
+      go-deps: { patterns: ["*"] }
+
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    groups:
+      actions: { patterns: ["*"] }

@@ -1,0 +1,188 @@
+# Quality and security gates. Runs on every pull request and is reused by
+# release.yml (workflow_call) so main is held to exactly the same checks.
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Tool images are pinned by digest so CI is reproducible and cannot be
+  # changed underneath us by a re-pushed tag. Same versions as the Makefile.
+  HADOLINT_IMAGE: hadolint/hadolint:v2.15.1@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d
+  SHELLCHECK_IMAGE: koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+  ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+  MIN_COVERAGE: "80"
+
+jobs:
+  go:
+    name: Go lint, test & coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+          working-directory: app
+
+      - name: Verify go.mod is tidy
+        run: go mod tidy -diff
+
+      - name: Unit tests (race detector + coverage)
+        run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Coverage report and threshold
+        run: |
+          go tool cover -func=coverage.out > coverage.txt
+          total=$(awk '/^total:/ {sub(/%/, "", $3); print $3}' coverage.txt)
+          {
+            echo "### Go test coverage: ${total}%"
+            echo
+            echo '```'
+            cat coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          go tool cover -html=coverage.out -o coverage.html
+          if awk -v t="$total" -v m="$MIN_COVERAGE" 'BEGIN { exit !(t < m) }'; then
+            echo "::error::Coverage ${total}% is below the ${MIN_COVERAGE}% minimum"
+            exit 1
+          fi
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: |
+            app/coverage.out
+            app/coverage.html
+          retention-days: 14
+
+  lint-config:
+    name: Dockerfile, shell & config lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: hadolint
+        run: docker run --rm -i "$HADOLINT_IMAGE" hadolint - < Dockerfile
+
+      - name: actionlint (workflows, incl. shellcheck of run steps)
+        run: docker run --rm -v "$PWD:/repo" -w /repo "$ACTIONLINT_IMAGE" -no-color
+
+      - name: shellcheck
+        run: |
+          mapfile -t scripts < <(git ls-files '*.sh')
+          printf 'Checking %s\n' "${scripts[@]}"
+          docker run --rm -v "$PWD:/mnt" -w /mnt "$SHELLCHECK_IMAGE" --severity=style "${scripts[@]}"
+
+      - name: system_health.sh behavioural tests
+        run: scripts/tests/test_system_health.sh
+
+      - name: docker compose config
+        run: docker compose config --quiet
+
+  image:
+    name: Build, smoke test & scan image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # upload Trivy SARIF to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (amd64, loaded locally)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: devops-task:ci
+          build-args: |
+            VERSION=0.0.0-ci
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,scope=image,mode=max
+
+      - name: Report image size
+        run: docker image ls devops-task:ci --format 'Image size - {{.Size}}' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test container (health, endpoints, graceful stop)
+        run: |
+          docker run -d --name smoke --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -p 8080:8080 devops-task:ci
+          for _ in $(seq 1 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' smoke)" = healthy ] && break
+            sleep 1
+          done
+          docker inspect -f 'health={{.State.Health.Status}} user={{.Config.User}}' smoke
+          curl -fsS localhost:8080/ | jq -e '.message == "Hello from DevOps Task!" and .status == "running" and .version == "0.0.0-ci"'
+          curl -fsS localhost:8080/health | jq -e '.status == "ok"'
+          curl -fsS localhost:8080/metrics | grep -q '^http_requests_total'
+          docker stop smoke
+          test "$(docker inspect -f '{{.State.ExitCode}}' smoke)" = 0
+          docker logs smoke | grep -q 'server stopped gracefully'
+
+      - name: Trivy report (HIGH,CRITICAL -> SARIF)
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-cache"
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" -v "$PWD:/out" "$TRIVY_IMAGE" \
+            image --no-progress --scanners vuln --severity HIGH,CRITICAL \
+            --format sarif --output /out/trivy.sarif devops-task:ci
+
+      - name: Upload SARIF to GitHub code scanning
+        if: always() && hashFiles('trivy.sarif') != ''
+        continue-on-error: true # fork PRs cannot write security events
+        uses: github/codeql-action/upload-sarif@e274593ecfcbcdc39c8f034978d84614cebcb71d # v4.39.5
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-image
+
+      - name: Trivy gate (fail on CRITICAL)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$RUNNER_TEMP/trivy-cache:/root/.cache/trivy" "$TRIVY_IMAGE" \
+            image --no-progress --scanners vuln --severity CRITICAL --exit-code 1 devops-task:ci
+
+  iac-scan:
+    name: Trivy misconfiguration scan (IaC, Dockerfile, k8s)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: trivy config (fail on HIGH/CRITICAL)
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "$TRIVY_IMAGE" \
+            config --severity HIGH,CRITICAL --exit-code 1 .
