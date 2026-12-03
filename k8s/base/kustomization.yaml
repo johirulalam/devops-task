@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+labels:
+  - pairs:
+      app.kubernetes.io/name: devops-task
+      app.kubernetes.io/part-of: devops-task
+    includeSelectors: false
+    includeTemplates: true
+
+resources:
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+  - hpa.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+
+# Non-sensitive configuration. The generator appends a content hash to the
+# name, so changing a value automatically triggers a rolling update.
+configMapGenerator:
+  - name: devops-task-config
+    literals:
+      - APP_ENV=kubernetes
+      - LOG_LEVEL=info
+      - SHUTDOWN_TIMEOUT=15s

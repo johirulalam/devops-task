@@ -1,0 +1,89 @@
+# Output of scripts/k8s/rollout-demo.sh on kind (v0.33.0, Kubernetes v1.37.0), 2026-12-03
+
+# Building 1.1.0 and loading it into kind
+Image: "devops-task:1.1.0" with ID "sha256:336274403c524c5c3dbffff3bc7862d482512aeff57ce3de70f1b3ee178749dc" not yet present on node "devops-task-control-plane", loading...
+
+$ kubectl -n devops-task get pods -l app.kubernetes.io/name=devops-task -o wide
+NAME                           READY   STATUS    RESTARTS   AGE   IP           NODE                        NOMINATED NODE   READINESS GATES
+devops-task-57fd8b468f-44jbf   1/1     Running   0          50s   10.244.0.8   devops-task-control-plane   <none>           <none>
+devops-task-57fd8b468f-7bn84   1/1     Running   0          50s   10.244.0.9   devops-task-control-plane   <none>           <none>
+
+# Rolling update 1.0.0 -> 1.1.0 (maxSurge=1, maxUnavailable=0)
+
+$ kubectl -n devops-task set image deployment/devops-task app=devops-task:1.1.0
+deployment.apps/devops-task image updated
+
+$ kubectl -n devops-task annotate deployment/devops-task kubernetes.io/change-cause=update to 1.1.0 --overwrite
+deployment.apps/devops-task annotated
+
+$ kubectl -n devops-task rollout status deployment/devops-task --timeout=180s
+Waiting for deployment "devops-task" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "devops-task" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "devops-task" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "devops-task" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "devops-task" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "devops-task" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "devops-task" rollout to finish: 1 old replicas are pending termination...
+deployment "devops-task" successfully rolled out
+
+[rolling update] requests: 131, failed (non-200): 0, versions served: 1.0.0=73 1.1.0=58 
+
+$ kubectl -n devops-task rollout history deployment/devops-task
+deployment.apps/devops-task 
+REVISION  CHANGE-CAUSE
+1         <none>
+2         update to 1.1.0
+
+
+$ curl -s -H Host: devops-task.localtest.me http://127.0.0.1:8081/
+{"message":"Hello from DevOps Task!","status":"running","version":"1.1.0"}
+
+
+# Rollback with kubectl rollout undo
+
+$ kubectl -n devops-task rollout undo deployment/devops-task
+Warning: resource deployments/devops-task was previously managed with 'kubectl apply'. Rolling back will not update the kubectl.kubernetes.io/last-applied-configuration annotation, which may cause unexpected behavior on future 'kubectl apply' operations. Consider using 'kubectl apply' with your previous configuration file instead.
+deployment.apps/devops-task rolled back
+
+$ kubectl -n devops-task rollout status deployment/devops-task --timeout=180s
+Waiting for deployment "devops-task" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "devops-task" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "devops-task" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "devops-task" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "devops-task" rollout to finish: 1 out of 2 new replicas have been updated...
+Waiting for deployment "devops-task" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "devops-task" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "devops-task" rollout to finish: 1 old replicas are pending termination...
+deployment "devops-task" successfully rolled out
+
+[rollback] requests: 122, failed (non-200): 0, versions served: 1.0.0=61 1.1.0=61 
+
+$ kubectl -n devops-task rollout history deployment/devops-task
+deployment.apps/devops-task 
+REVISION  CHANGE-CAUSE
+2         update to 1.1.0
+3         <none>
+
+
+$ curl -s -H Host: devops-task.localtest.me http://127.0.0.1:8081/
+{"message":"Hello from DevOps Task!","status":"running","version":"1.0.0"}
+
+
+$ kubectl -n devops-task get pods -l app.kubernetes.io/name=devops-task -o wide
+NAME                           READY   STATUS        RESTARTS   AGE   IP            NODE                        NOMINATED NODE   READINESS GATES
+devops-task-57fd8b468f-kpw5m   1/1     Running       0          14s   10.244.0.13   devops-task-control-plane   <none>           <none>
+devops-task-57fd8b468f-vmddw   1/1     Running       0          8s    10.244.0.14   devops-task-control-plane   <none>           <none>
+devops-task-5b9c7b4f6-zn6z5    1/1     Terminating   0          28s   10.244.0.11   devops-task-control-plane   <none>           <none>
+
+# HorizontalPodAutoscaler under load
+# 16 parallel curl loops through the Ingress for 100s; HPA target = 70% of the 50m CPU request,
+# scale-up policy = max 2 pods / 30s, maxReplicas = 6.
+
+$ watch kubectl -n devops-task get hpa devops-task
+t+15s   cpu: 2%/70%     replicas=2
+t+30s   cpu: 2%/70%     replicas=2
+t+45s   cpu: 165%/70%   replicas=2
+t+60s   cpu: 296%/70%   replicas=4
+t+75s   cpu: 198%/70%   replicas=4
+t+90s   cpu: 154%/70%   replicas=6
+t+105s  cpu: 123%/70%   replicas=6

@@ -20,6 +20,7 @@ env:
   SHELLCHECK_IMAGE: koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
   ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
   TFLINT_IMAGE: ghcr.io/terraform-linters/tflint:v0.66.0@sha256:65b9944a9274c4989492c1d79998c2801664bf8a55fddb4bd3a9e6d73a006ddc
+  KUBECONFORM_IMAGE: ghcr.io/yannh/kubeconform:v0.8.0@sha256:faffaf43f95aa6425306e1ab8d6fcad72acb9049158f38e574c085ea1ec0f64e
   TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
   MIN_COVERAGE: "80"
 
@@ -106,6 +107,13 @@ jobs:
 
       - name: docker compose config
         run: docker compose config --quiet
+
+      - name: Kubernetes manifests (kustomize build + kubeconform strict)
+        run: |
+          cp k8s/overlays/local/secrets.env.example k8s/overlays/local/secrets.env
+          kubectl kustomize k8s/overlays/local > rendered.yaml
+          docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary < rendered.yaml
+          docker run --rm -i "$KUBECONFORM_IMAGE" -strict -summary < k8s/kind/traefik.yaml
 
   image:
     name: Build, smoke test & scan image

@@ -1,0 +1,24 @@
+# Default-deny for the app pods: only the ingress controller and the
+# monitoring namespace may connect, and the app may not open any outbound
+# connections (it has no dependencies). Kubelet probes are not affected.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: devops-task
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: devops-task
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: http
+          protocol: TCP
+  egress: []
