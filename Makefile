@@ -64,3 +64,32 @@ up: ## Start the app with docker compose
 .PHONY: down
 down: ## Stop everything started by docker compose
 	docker compose down
+
+# --------------------------------------------------------------- observability
+.PHONY: env
+env: ## Create .env and git-ignored secret files (random Grafana password) if missing
+	@test -f .env || { cp .env.example .env; echo "created .env"; }
+	@grep -q '^DOCKER_GID=' .env || echo "DOCKER_GID=$$(stat -c %g /var/run/docker.sock)" >> .env
+	@# Directory is private to you; files are world-readable *inside* it so the
+	@# non-root Grafana/Alertmanager users can read their bind-mounted secret.
+	@mkdir -p secrets && chmod 700 secrets
+	@test -s secrets/grafana_admin_password || { \
+	  head -c 18 /dev/urandom | base64 | tr -d '/+=\n' > secrets/grafana_admin_password; \
+	  echo "created secrets/grafana_admin_password"; }
+	@test -f secrets/alert_webhook_url || { \
+	  printf '%s' "$${ALERT_DISCORD_WEBHOOK_URL:-}" > secrets/alert_webhook_url; \
+	  echo "created secrets/alert_webhook_url (set ALERT_DISCORD_WEBHOOK_URL to fill it)"; }
+	@chmod 644 secrets/grafana_admin_password secrets/alert_webhook_url
+
+.PHONY: monitoring-up
+monitoring-up: env ## Start the app + full observability stack
+	docker compose --profile monitoring up -d --build
+
+.PHONY: monitoring-down
+monitoring-down: ## Stop the app and the observability stack
+	docker compose --profile monitoring down
+
+.PHONY: promtool
+promtool: ## Check Prometheus config/rules and run the alert unit tests
+	docker run --rm -v "$(CURDIR)/monitoring/prometheus":/etc/prometheus --entrypoint promtool prom/prometheus:v3.16.0 check config /etc/prometheus/prometheus.yml
+	docker run --rm -v "$(CURDIR)/monitoring/prometheus":/etc/prometheus -w /etc/prometheus/tests --entrypoint promtool prom/prometheus:v3.16.0 test rules alerts_test.yml

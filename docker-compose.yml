@@ -1,7 +1,13 @@
-# Local runtime for the devops-task service.
+# Local runtime for the devops-task service and its observability stack.
 #
-#   docker compose up -d --build        # app on http://localhost:8080
+#   docker compose up -d --build                        # app only, http://localhost:8080
+#   docker compose --profile monitoring up -d --build   # + Prometheus, Grafana, Loki, Alloy,
+#                                                       #   node-exporter, cAdvisor, Alertmanager
+# (or set COMPOSE_PROFILES=monitoring in .env and just run `docker compose up -d`)
 #
+# Network exposure: only the app (8080) and Grafana (3000) are published.
+# Everything else talks over the internal "monitoring" network, which has no
+# route to the outside world.
 name: devops-task
 
 x-logging: &default-logging
@@ -10,6 +16,14 @@ x-logging: &default-logging
   options:
     max-size: "10m"
     max-file: "3"
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped
+  logging: *default-logging
 
 services:
   app:
@@ -53,3 +67,249 @@ services:
           cpus: "0.10"
           memory: 32M
     logging: *default-logging
+    networks: [default, monitoring]
+
+  # ------------------------------------------------------------ monitoring
+  prometheus:
+    <<: *hardening
+    profiles: [monitoring]
+    image: prom/prometheus:v3.16.0
+    container_name: devops-task-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Explicit retention: 15 days or 2 GB, whichever is hit first.
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+    networks: [monitoring]
+
+  alertmanager:
+    <<: *hardening
+    profiles: [monitoring]
+    image: prom/alertmanager:v0.35.1
+    container_name: devops-task-alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./monitoring/alertmanager:/etc/alertmanager:ro
+      - alertmanager-data:/alertmanager
+    secrets:
+      - alert_webhook_url
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+    # "egress" (no published ports) lets it reach the Discord/Slack webhook.
+    networks: [monitoring, egress]
+
+  loki:
+    <<: *hardening
+    profiles: [monitoring]
+    image: grafana/loki:3.7.11
+    container_name: devops-task-loki
+    command: ["-config.file=/etc/loki/loki.yml"]
+    volumes:
+      - ./monitoring/loki/loki.yml:/etc/loki/loki.yml:ro
+      - loki-data:/loki
+    tmpfs:
+      - /tmp
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+    networks: [monitoring]
+
+  alloy:
+    <<: *hardening
+    profiles: [monitoring]
+    image: grafana/alloy:v1.22.0
+    container_name: devops-task-alloy
+    # Non-root: the image defaults to root only to read docker.sock, which
+    # this setup never mounts (the socket proxy is used instead).
+    user: "473:473"
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./monitoring/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - alloy-data:/var/lib/alloy
+    tmpfs:
+      - /tmp
+    depends_on:
+      loki:
+        condition: service_started
+      docker-socket-proxy:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256M }
+    networks: [monitoring]
+
+  # Read-only, allow-listed Docker API for Alloy and cAdvisor, so neither of
+  # them mounts docker.sock (which is equivalent to root on the host).
+  docker-socket-proxy:
+    <<: *hardening
+    profiles: [monitoring]
+    image: wollomatic/socket-proxy:1.14.0
+    container_name: devops-task-socket-proxy
+    # Runs as nobody; membership of the host's docker group (GID written to
+    # .env by `make env`) is the only thing that grants socket access.
+    group_add:
+      - "${DOCKER_GID:-999}"
+    command:
+      - -loglevel=WARN
+      - -listenip=0.0.0.0
+      - -allowfrom=alloy,cadvisor
+      # Read-only allow-list (the proxy anchors each regex with ^...$).
+      - -allowGET=/(v[0-9.]+/)?(_ping|version|info|events|networks|containers/json|containers/[a-zA-Z0-9_.-]+/(json|logs|stats))
+      - -allowHEAD=/(v[0-9.]+/)?_ping
+      - -allowhealthcheck
+      - -watchdoginterval=30
+      - -stoponwatchdog
+    healthcheck:
+      test: ["CMD", "/healthcheck"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+    networks: [monitoring]
+
+  # Host metrics. Runs in the host network namespace (otherwise it would
+  # report the container's own interfaces, not the host's) but listens only
+  # on the internal monitoring network's gateway IP: not on localhost, the LAN
+  # or the internet, and reachable only by containers on that network.
+  node-exporter:
+    <<: *hardening
+    profiles: [monitoring]
+    image: prom/node-exporter:v1.13.1
+    container_name: devops-task-node-exporter
+    command:
+      - --web.listen-address=172.31.250.1:9100
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host/root
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run|var/lib/docker/.+|var/snap/.+|snap/.+)($$|/)
+      - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|tmpfs)$$
+    network_mode: host
+    pid: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro,rslave
+    deploy:
+      resources:
+        limits: { cpus: "0.25", memory: 64M }
+
+  # Per-container CPU/memory/network from cgroups.
+  cadvisor:
+    <<: *hardening
+    profiles: [monitoring]
+    image: ghcr.io/google/cadvisor:v0.61.1
+    container_name: devops-task-cadvisor
+    command:
+      - --docker=tcp://docker-socket-proxy:2375
+      - --docker_only=true
+      - --housekeeping_interval=15s
+      - --store_container_labels=false
+      - --whitelisted_container_labels=com.docker.compose.service,com.docker.compose.project
+      # Only what the dashboards/alerts use; the rest is high-cardinality noise.
+      - --enable_metrics=cpu,memory,network,oom_event
+    volumes:
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+      - /dev/disk:/dev/disk:ro
+    devices:
+      - /dev/kmsg # OOM-kill events
+    # cAdvisor registers its Docker integration once at start-up, so the
+    # proxy must be up first or container names/labels would be missing.
+    depends_on:
+      docker-socket-proxy:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 128M }
+    networks: [monitoring]
+
+  grafana:
+    <<: *hardening
+    profiles: [monitoring]
+    image: grafana/grafana:13.3.2
+    container_name: devops-task-grafana
+    ports:
+      - "${GRAFANA_HOST_PORT:-3000}:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      # Read from a secret file: the password never appears in `docker inspect`.
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/application.json
+    secrets:
+      - grafana_admin_password
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    depends_on: [prometheus, loki]
+    deploy:
+      resources:
+        limits: { cpus: "1.0", memory: 512M }
+    # "default" for the published port, "monitoring" to reach the data sources.
+    networks: [default, monitoring]
+
+networks:
+  default: {}
+  monitoring:
+    # No external connectivity; the fixed subnet gives node-exporter a stable
+    # gateway address to listen on (see node-exporter above).
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+          gateway: 172.31.250.1
+  egress: {}
+
+volumes:
+  prometheus-data:
+  alertmanager-data:
+  loki-data:
+  alloy-data:
+  grafana-data:
+
+secrets:
+  # Git-ignored files created by `make env`. File-based secrets work with
+  # read-only containers and never show up in `docker inspect` or env dumps.
+  # Compose refuses to start if a file is missing.
+  grafana_admin_password:
+    file: ./secrets/grafana_admin_password
+  alert_webhook_url:
+    file: ./secrets/alert_webhook_url
