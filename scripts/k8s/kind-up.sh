@@ -26,7 +26,7 @@ for cmd in docker kind kubectl; do
   }
 done
 
-if kind get clusters 2>/dev/null | grep -qx "${CLUSTER}"; then
+if grep -qx "${CLUSTER}" < <(kind get clusters 2>/dev/null); then
   log "Reusing kind cluster '${CLUSTER}'"
 else
   log "Creating kind cluster '${CLUSTER}'"
@@ -40,7 +40,8 @@ kubectl apply -f "${ROOT}/k8s/kind/traefik.yaml"
 log "Installing metrics-server ${METRICS_SERVER_VERSION} (needed by the HPA)"
 kubectl apply -f "https://github.com/kubernetes-sigs/metrics-server/releases/download/${METRICS_SERVER_VERSION}/components.yaml"
 # kind's kubelets use self-signed serving certs.
-if ! kubectl -n kube-system get deploy metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}' | grep -q kubelet-insecure-tls; then
+metrics_args=$(kubectl -n kube-system get deploy metrics-server -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null || true)
+if ! grep -q kubelet-insecure-tls <<<"${metrics_args}"; then
   kubectl -n kube-system patch deployment metrics-server --type=json \
     -p='[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
 fi

@@ -259,7 +259,7 @@ func TestGracefulShutdown(t *testing.T) {
 	// Start a slow request, then trigger shutdown while it is in flight.
 	result := make(chan int, 1)
 	go func() {
-		resp, err := http.Get(base + "/fault?status=503&delay=300ms")
+		resp, err := testClient.Get(base + "/fault?status=503&delay=300ms")
 		if err != nil {
 			result <- -1
 			return
@@ -285,17 +285,26 @@ func TestGracefulShutdown(t *testing.T) {
 	if !strings.Contains(logs.String(), "server stopped gracefully") {
 		t.Error("missing graceful shutdown log line")
 	}
-	if resp, err := http.Get(base + "/health"); err == nil {
+	if resp, err := testClient.Get(base + "/health"); err == nil {
 		resp.Body.Close()
 		t.Error("server still accepting connections after shutdown")
 	}
+}
+
+// testClient never reuses connections. With keep-alives, Go's Transport can
+// park a spare connection it dialled but never used; http.Server.Shutdown
+// waits up to 5s for such a never-used connection, which made the shutdown
+// test flaky on slow CI runners.
+var testClient = &http.Client{
+	Timeout:   5 * time.Second,
+	Transport: &http.Transport{DisableKeepAlives: true},
 }
 
 func waitHealthy(t *testing.T, base string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		if resp, err := http.Get(base + "/health"); err == nil {
+		if resp, err := testClient.Get(base + "/health"); err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				return
