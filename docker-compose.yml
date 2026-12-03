@@ -232,8 +232,13 @@ services:
       # Only what the dashboards/alerts use; the rest is high-cardinality noise.
       - --enable_metrics=cpu,memory,network,oom_event
     volumes:
+      # Read-only, and only what it uses (not the usual "/:/rootfs"):
+      # cgroup stats from /sys, container metadata from Docker's layer DB,
+      # per-container network from /proc/<pid>/net/dev. cAdvisor looks for
+      # the last two under /rootfs when it runs in a container.
       - /sys:/sys:ro
-      - /var/lib/docker:/var/lib/docker:ro
+      - /var/lib/docker:/rootfs/var/lib/docker:ro
+      - /proc:/rootfs/proc:ro
       - /dev/disk:/dev/disk:ro
     # OOM-kill events are read from the kernel log: that needs the device
     # and CAP_SYSLOG (read-only access to dmesg), nothing more.
